@@ -303,7 +303,9 @@ static int      g_aspect = 0;      /* 0 = 16:9 fullscreen (1920x1080), 1 = nativ
 static int      g_match = 0;       /* the panel at the camera's rate (genlock.h) */
 static int      g_rows = 0;        /* which of the panel's timings at that rate: gl_timing_rows */
 static int      g_match_first = 0; /* the panel before the pictures and the recorder (panel_first.h) */
-static int      g_direct = 0;      /* rows go into the picture that is on the panel */
+static int      g_direct = 0;      /* rows go into the picture that is on the panel; 2: only at the camera's rate */
+static int      g_ahead = 0;       /* us, genlock_t.ahead */
+static int      g_panel90 = 0;     /* the panel at 90 Hz for 540p90 */
 static int      g_early = 1;       /* hand pictures to the display before their last rows are written */
 static int      g_lost = 0;        /* after a lost signal only a whole picture is shown (SIGNAL LOST itself: hud_warn.h) */
 static int      g_ground = -1;     /* the craft's OSD: 1 disarmed, 0 not (any more), -1 it never said (genlock.h) */
@@ -440,6 +442,8 @@ static void on_hud_settings(const ofdm_settings_t *set) {
     __atomic_store_n(&g_rows, set->panel_rows, __ATOMIC_RELAXED);
     __atomic_store_n(&g_match_first, set->match_first, __ATOMIC_RELAXED);
     __atomic_store_n(&g_direct, set->direct, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ahead, set->ahead, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_panel90, set->panel90, __ATOMIC_RELAXED);
     __atomic_store_n(&g_lost, set->lost, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hide, set->hide, __ATOMIC_RELAXED);
     __atomic_store_n(&g_conceal, set->conceal, __ATOMIC_RELAXED);
@@ -810,8 +814,11 @@ static void *panel_fn(void *arg) {
         const int ours = screen_is_ours(), want = __atomic_load_n(&g_match, __ATOMIC_RELAXED);
         const int direct = __atomic_load_n(&g_direct, __ATOMIC_RELAXED);
         beam_t bm;
-        if (direct) screen_tick();                             /* nothing is handed over that would tell the rhythm */
         screen_beam(&bm);
+        if (direct == 1 || (direct && ours && bm.own > 0.0)) { /* nothing is handed over that would tell the rhythm */
+            screen_tick();
+            screen_beam(&bm);
+        }
         int say;
         const int rec = want || ours ? word_read(rec_file) : REC_OFF;
         pthread_mutex_lock(&G.mu);
@@ -862,8 +869,10 @@ static void panel_measure(const ofdm_mode_t *m, uint64_t t_begin, double need, d
     const double T0 = panel_cycle_us(m);
     pthread_mutex_lock(&G.mu);
     G.plain = T0 < 16000.0 || T0 > 17400.0;                    /* 60 Hz is what the panel is known to do */
+    if (T0 > 11000.0 && T0 < 11300.0 && __atomic_load_n(&g_panel90, __ATOMIC_RELAXED)) G.plain = 0;    /* between that and its own 100 */
     if (G.plain) { pthread_mutex_unlock(&G.mu); return; }
     const int other = T0 != G.g.T0;
+    G.g.ahead = __atomic_load_n(&g_ahead, __ATOMIC_RELAXED);
     double ppm;
     G.g.every = panel_every(m);
     gl_begin(&G.g, T0, (double)t_begin);
@@ -893,7 +902,7 @@ typedef struct {
     int           hidden;                                      /* not at all: the panel is set first (panel_first.h) */
     const pic_slot_t *s;
     uint32_t      n_row, us_row, us_row_max;                   /* this picture's, see pic_worker_t */
-    int           into;                                        /* hidden, but the next ones will go into the shown one */
+    int           into;                                        /* this one does not, but the next ones will go into the shown one */
 } pic_early_t;
 
 static void pic_row_done(void *vctx, int row) {
@@ -909,6 +918,11 @@ static void pic_row_done(void *vctx, int row) {
     if (e->direct) __atomic_store_n(&e->ctx->last_frame_us, now, __ATOMIC_RELEASE);        /* seen, whatever becomes of the rest */
     const double need = e->direct || e->into ? gl_row_direct(row, e->lh, e->row, (double)now) : gl_row(row, e->lh, e->row, (double)now);
     if (need > e->need) e->need = need;
+    if (e->direct && !row) {                                   /* the refresh that comes by next (usb2sync in the log) */
+        beam_t b;
+        screen_beam(&b);
+        e->sync = beam_sync(&b, now, -(int)(GL_BLANK * (e->panel > 0.0 ? e->panel : 8.986)));
+    }
     if (e->pushed || e->whole || e->hidden) return;
     beam_t bm;
     screen_beam(&bm);
@@ -1015,11 +1029,15 @@ static void *pic_worker_fn(void *arg) {
             }
             const int into = bands && !job.have_helper && mode->frame <= 600 &&        /* not at 30 a second: it tears */
                              __atomic_load_n(&g_direct, __ATOMIC_RELAXED);
-            early.into = early.hidden && into;
             early.whole = !early.hidden && __atomic_load_n(&g_lost, __ATOMIC_RELAXED) && now_us() > last + WARN_US;
-            const int direct = !early.whole && !early.hidden && early.on && into;
+            beam_t runs;
+            screen_beam(&runs);
+            /* 2: at the panel's own 100 Hz it would tear all the time, so the pictures are handed over until it is set */
+            const int direct = !early.whole && !early.hidden && early.on && into &&
+                               (__atomic_load_n(&g_direct, __ATOMIC_RELAXED) == 1 || runs.own > 0.0);
             cur = direct ? pic_front(w->lctx, shown_mode.w, shown_mode.h) : NULL;
             early.direct = cur != NULL;
+            early.into = into && !early.direct;
             if (early.hidden) cur = &hid;
             if (!cur) cur = pic_screen(w->lctx, shown_mode.w, shown_mode.h);
             po.w = shown_mode.w; po.h = shown_mode.h;
@@ -1030,8 +1048,6 @@ static void *pic_worker_fn(void *arg) {
             early.sync = 0;
             early.need = -1e18;
             early.s = s; early.n_row = early.us_row = early.us_row_max = 0;
-            beam_t runs;
-            screen_beam(&runs);
             pthread_mutex_lock(&G.mu);
             early.row = G.g.h ? gl_next(&G.g) : 14.6;
             early.panel = gl_runs(&G.g, &runs);
@@ -2456,6 +2472,15 @@ static int dsp_option(s2_stream_opts_t *o, const char *name, const char *v) {
     return 0;
 }
 
+/* dev.conf cpu_awake: no core falls into a sleep that it takes long to wake from, for as long as this program runs */
+static void stay_awake(void) {
+    static int fd = -1;                         /* the wish holds while the file is open */
+    const int32_t us = 0;
+    if (fd < 0) fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
+    const int ok = fd >= 0 && write(fd, &us, sizeof us) == (ssize_t)sizeof us;
+    fprintf(stderr, "open_ofdm: processor kept awake: %s\n", ok ? "yes" : strerror(errno));
+}
+
 static void read_for(int ms) {                  /* a message's time on the panel; BACK ends it */
     for (; ms > 0 && !g_stop; ms -= 50) usleep(50000);
 }
@@ -3076,6 +3101,7 @@ int main(int argc, char **argv) {
 
     ofdm_settings_t set;
     ofdm_settings_read(TG_PATH_CONFIG "/" OFDM_SETTINGS_FILE, &set);
+    if (set.cpu_awake) stay_awake();
     const int picked = ofdm_engine_pick(engine, rf_bw != 0, &set);
     if (picked != OFDM_ENGINE_E3T) {
         dsp_files_t files = { ap_path, cp_path, use_l1c_lite ? l1c_path : NULL, boot_path, rpc_path, 2, 0 };
@@ -3107,6 +3133,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "open_ofdm (s2): 4 antennas, upstream's firmware of 67d9f44 unchanged, with its calibration (%s, %s)\n",
                     files.ap, files.cp);
         }
+        if (picked == OFDM_ENGINE_DSP4 && strstr(files.ap, "ap_ofdm4p2.bin")) s2_opts.part_syms = set.radio_part;
         s2_radio_set_opts(&s2_opts);
         return run_live_dsp(freq_mhz, band_sel, use_nco, gain_db, show_osd, &files);
     }

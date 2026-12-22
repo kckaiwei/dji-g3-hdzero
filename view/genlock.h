@@ -20,7 +20,7 @@
 #define GL_SECONDS  32          /* the line through the pictures' beginnings goes over so many */
 #define GL_FIRST    20          /* so many before the panel is set: the rate is good to about 1 ppm then */
 #define GL_MIN      30          /* pictures a second, else that second does not count */
-#define GL_MOST     80
+#define GL_MOST     100         /* 540p90 has 90 */
 #define GL_AHEAD    800.0       /* added to what nine in ten pictures need */
 #define GL_HAND     1800.0      /* from the first row written to the sync: BEAM_LATCH and a little */
 #define GL_SLOWER   2e-6        /* rather a little slow: the sync then comes later, not too early */
@@ -68,6 +68,7 @@ typedef struct {
     int known, fresh, wrong, quick;         /* rate is; the camera was switched on since the panel was set; the panel has
                                              * another one's rate; it was set with `rate`, not yet checked */
     int looked, better, moved;              /* GL_LOOK was; `would` is to be taken; it was, with one set more */
+    double ahead;                           /* instead of GL_AHEAD, us; 0: that */
     double ran;                             /* us a row with the timing that the panel was given, 0: none. h, v: the next one's */
     double slack;                           /* of the last second, with `set` */
     int h, v;
@@ -79,7 +80,7 @@ static inline void gl_camera(genlock_t *g, double T0) {     /* from the beginnin
     g->T0 = T0; g->sets = o.sets; g->off = o.off; g->h = o.h; g->v = o.v; g->every = o.every;
     g->rate = o.rate; g->was = o.was; g->lost = o.lost; g->came = o.came;
     g->seeded = o.seeded; g->known = o.known; g->fresh = o.fresh; g->wrong = o.wrong; g->quick = o.quick;
-    g->looked = o.looked; g->moved = o.moved; g->ran = o.ran;
+    g->looked = o.looked; g->moved = o.moved; g->ran = o.ran; g->ahead = o.ahead;
     if (g->known) g->b = g->rate;
 }
 
@@ -164,7 +165,7 @@ static inline void gl_second(genlock_t *g) {
     int nr = 0;
     for (int i = 0; i < g->m; i++) if (!g->lj[i] || !clear) r[nr++] = g->lr[i] - g->a - g->b * g->lk[i];
     gl_sort(r, nr);
-    g->would = r[((nr - 1) * 3) / 4] + GL_AHEAD;                /* of two or three seconds never the worst */
+    g->would = r[((nr - 1) * 3) / 4] + (g->ahead > 0.0 ? g->ahead : GL_AHEAD);                /* of two or three seconds never the worst */
     if (!g->set) g->req = g->would;
     if (g->quick && g->m >= GL_FIRST) {
         g->quick = 0;

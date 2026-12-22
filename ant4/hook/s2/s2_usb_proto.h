@@ -114,6 +114,12 @@ struct s2_ofdm_telem {
 
 _Static_assert(sizeof(struct s2_ofdm_telem) == 128u, "s2_ofdm_telem size");
 
+/* S2_USB_OP_DEMOD_STREAM, a1 bits 8..11: banks of 4 symbols a USB transfer (1, 2 or 4) instead of a chunk of 32 symbols; 0:
+ * the chunk. Transfers may be joined when USB lags, never over a chunk's end. The answer's v1 is the bytes of a transfer:
+ * an image that does not know parts (it looks at a1 != 0 only) says 15,360 there and sends chunks. */
+#define S2_DEMOD_PART_SHIFT           8u
+#define S2_DEMOD_PART_MASK            0x0fu
+
 /* Phase C/D compact per-OFDM-symbol demodulated output packet (480 B/sym = 12.27 MB/s @ 25,568 sym/s;
  * 32 symbols = 15,360 B = exact 15 x 1024 B USB 3.0 burst, zero ZLP, 8.5x smaller than FFT stream!). */
 #define S2_OFDM_SYM_PKT_MAGIC         0x5348u /* "SH" */

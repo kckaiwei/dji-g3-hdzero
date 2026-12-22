@@ -3,6 +3,13 @@
 All notable changes to OpenOFDM. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions marked `-experimental` are test builds: fly them only where losing the picture is safe.
 
+## Unreleased
+
+- **Less latency, for the bench**: five switches in `dev.conf`, all off, so nothing changes without that file. `radio_part`
+  (the radio chip sends 4, 8 or 16 symbols at a time instead of 32, and slices them sooner), `direct=2`, `ahead`, `panel90`
+  (540p90 with the panel at 90 Hz) and `cpu_awake`. Together about 2.2 ms less at 720p60 and 5.4 ms less at 540p90 in the simulation
+  ([SETTINGS](docs/SETTINGS.md#less-latency)). Never run on the goggles.
+
 ## [v0.2.2] – lossless recording by default, recordings to video in one command
 
 - **Recording: Lossless (60 fps)** is the new default. With *Both*, DJI's own recording often broke up while the

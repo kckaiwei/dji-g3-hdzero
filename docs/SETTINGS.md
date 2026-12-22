@@ -62,12 +62,34 @@ everything is as released. A key in `dev.conf` also wins over the same key of th
 | `look_short` | `0`, `1` | E3T v4: 11 symbols looked ahead instead of 15. Simulated |
 | `c2d` | `Off`, `4 strips`, `9 strips`, `15 strips` | The 2D unit stretches the picture. Never run on the goggles |
 | `panel_rows` | `0`, `1` | With Panel at camera rate: the panel reads its rows faster. Simulated |
-| `direct` | `0`, `1` | Writes every row into the shown picture. Bench only |
+| `direct` | `0`, `1`, `2` | Writes every row into the shown picture. Bench only. `2`: only while the panel runs at the camera's rate, never at its own 100 Hz, where it tears all the time. `2` was never run on the goggles |
+| `radio_part` | `32`, `16`, `8`, `4` | DSP 4 antennas: symbols in one USB transfer, for less latency ([below](#less-latency)). Takes the firmware `ap_ofdm4p2.bin`; not with `Steadier`, `+ corrected` or `rx_log`. Never run on the radio |
+| `ahead` | us, `100` to `3000` (`800`) | With Panel at camera rate: how much sooner than needed a picture is ready for the panel. Less is sooner, and tears or repeats more often. Simulated |
+| `panel90` | `0`, `1` | With Panel at camera rate: the panel at 90 Hz for 540p90, which else runs at 100 Hz. This panel was never given that rate. Simulated |
+| `cpu_awake` | `0`, `1` | Keeps the goggles' processor out of deep sleep while OpenOFDM runs (`/dev/cpu_dma_latency`). Costs battery and heat; the log says whether it was allowed. Never run on the goggles |
 | `gain` | dB (`12`) | The receiver's gain at the start and for the scan |
 | `hide`, `conceal` | `0`, `1` (`conceal` also `2`) | Glitch cleanup's two halves, over the menu's choice |
 | `lost` | `0`, `1` | SIGNAL LOST apart from Warnings |
 | `rec_switch` | `1`, `0` | `0`: the OSD's `&0`..`&9` start nothing and are drawn |
 | `testmode` | `0`, `1` | **What do these do?** also runs the test plan `data/open_ofdm/testplan.txt` ([`testplan.h`](../testplan.h)): OK is *Next test*, RIGHT *Restart tests*. A test's keys that the menu does not have, and its `engine`, are written into `dev.conf` |
+
+### Less latency
+
+From a row complete on the air to the panel showing it, DSP with 4 antennas, by `test/genlock_test.c`. The radio chip's times in it
+are counted from its source, not measured, so take the differences and not the absolute values. None of it was run on the goggles.
+
+| `dev.conf` | 720p60 | 540p90 |
+|---|---|---|
+| nothing | 4.56 ms | 8.18 ms (panel at 100 Hz) |
+| `panel90=1` | | 5.63 ms |
+| `radio_part=8` (with `panel90=1` for 540p90, as all below) | 3.59 ms | 4.67 ms |
+| `direct=2` | 3.80 ms | 4.17 ms |
+| `radio_part=8`, `direct=2` | 2.77 ms | 3.18 ms |
+| `radio_part=8`, `direct=2`, `ahead=400` | 2.38 ms | 2.81 ms |
+| `radio_part=4`, `direct=2`, `ahead=400` | 2.21 ms | 2.63 ms |
+
+Try them one at a time, on the bench. `usb2sync` in the log counts from the USB transfer, so it does not show what `radio_part`
+gains: only filming both goggles does.
 
 ## Known problems
 

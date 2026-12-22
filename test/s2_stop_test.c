@@ -24,7 +24,9 @@ static int fake_poll(struct pollfd *p, int n, int ms) { (void)p; (void)n; (void)
 static int hang_at, hang_out, calls, streaming, queued;
 static struct s2_usb_rsp answer;
 static int have_answer, extra, writing;
-static struct usbdevfs_urb *q[16];
+static struct usbdevfs_urb *q[64];
+static int parts_known, part_len, odd_counts;     /* the radio can send parts; bytes a transfer, 0 a whole chunk */
+static unsigned long got_syms;
 static volatile int stop;
 static uint64_t stop_at;
 
@@ -35,16 +37,16 @@ static int silent(unsigned ms) { usleep(ms * 1000u); errno = ETIMEDOUT; return -
 
 static int fake_ioctl(int fd, unsigned long what, void *arg) {
     (void)fd;
-    if (what == USBDEVFS_SUBMITURB) { q[queued++ & 15] = arg; return 0; }
+    if (what == USBDEVFS_SUBMITURB) { q[queued++ & 63] = arg; return 0; }
     if (what == USBDEVFS_REAPURBNDELAY) {
         static uint64_t last;
-        if (!queued || !streaming || now_us() - last < 1200u) { errno = EAGAIN; return -1; }
+        if (!queued || !streaming || now_us() - last < (part_len ? 300u : 1200u)) { errno = EAGAIN; return -1; }
         last = now_us();
         struct usbdevfs_urb *u = q[0];
         memmove(q, q + 1, sizeof q - sizeof q[0]);
         queued--;
         u->status = 0;
-        u->actual_length = u->buffer_length;
+        u->actual_length = part_len ? part_len : u->buffer_length;
         *(struct usbdevfs_urb **)arg = u;
         return 0;
     }
@@ -61,7 +63,12 @@ static int fake_ioctl(int fd, unsigned long what, void *arg) {
         have_answer = 1; extra = 0; writing = 0;
         if (c->op == S2_USB_OP_MEM_WRITE) writing = (int)c->a1;
         if (c->op == S2_USB_OP_TELEM) { answer.extra_len = 80u; extra = 80; }
-        if (c->op == S2_USB_OP_DEMOD_STREAM) streaming = c->a1 != 0u;
+        if (c->op == S2_USB_OP_DEMOD_STREAM) {
+            const uint32_t ask = (c->a1 >> S2_DEMOD_PART_SHIFT) & S2_DEMOD_PART_MASK;
+            streaming = c->a1 != 0u;
+            if (streaming) part_len = parts_known && ask ? (int)(ask * 4u * sizeof(struct s2_ofdm_sym_pkt)) : 0;
+            answer.v1 = part_len ? (uint32_t)part_len : (uint32_t)S2_DEMOD_CHUNK_SZ;
+        }
         if (c->op == S2_USB_OP_DSP_HALT && streaming) { streaming = 0; have_answer = 0; }
         return (int)b->len;
     }
@@ -84,7 +91,12 @@ static double run(int at, int out, int ms) {
         while (!dead && !stop) {
             size_t n;
             s2_radio_stats_t st;
-            if (s2_radio_next(200, &n)) { s2_radio_done(); continue; }
+            if (s2_radio_next(200, &n)) {
+                got_syms += n;
+                odd_counts += n * sizeof(struct s2_ofdm_sym_pkt) != (part_len ? (size_t)part_len : S2_DEMOD_CHUNK_SZ);
+                s2_radio_done();
+                continue;
+            }
             s2_radio_stats(&st);
             dead = st.failed;
         }
@@ -121,5 +133,16 @@ int main(void) {
         if (s > 2.0) printf("FAIL silent from call %d (%s): %.2f s\n", k, out ? "command" : "answer", s);
     }
     printf("silent at every call in turn: at most %.2f s %s\n", worst, worst <= 2.0 && all > 15 ? "ok" : "FAILED");
-    return !(worst <= 2.0 && all > 15);
+    /* a chunk in parts (dev.conf radio_part), from a radio that can and from one that cannot */
+    int bad = 0;
+    for (parts_known = 1; parts_known >= 0; parts_known--) for (int syms = 4; syms <= 16; syms *= 2) {
+        s2_stream_opts_t o = { .part_syms = syms };
+        s2_radio_set_opts(&o);
+        got_syms = 0; odd_counts = 0;
+        const double s = run(-1, 0, 300);
+        const int ok = got_syms > 1000 && !odd_counts && s <= 2.0 && (part_len != 0) == parts_known;
+        bad += !ok;
+        printf("%d symbols a transfer, %s: %lu symbols, out %.2f s after the stop %s\n", syms, parts_known ? "known" : "not known", got_syms, s, ok ? "ok" : "FAILED");
+    }
+    return !(worst <= 2.0 && all > 15) || bad;
 }
