@@ -194,6 +194,18 @@ static uint32_t dispatch(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         }
         return st;
     }
+#if defined(S2_BOARD_N3)
+    case S2_AMT_LITE_N3_DC_DIAG: {
+        static uint32_t diag[S2_N3_DC_DIAG_WORDS];
+        if (a0 == 1u) {
+            if (a1 >= S2_N3_DC_DIAG_WORDS) return S2_AMT_LITE_BAD_ARGUMENT;
+            mailbox.reserved_ext = diag[a1];
+            return S2_AMT_LITE_OK;
+        }
+        if (mailbox.state != S2_AMT_LITE_RUNNING) return S2_AMT_LITE_NOT_PREPARED;
+        return s2_amt_lite_n3_dc_diag(mailbox.tune.ant_mask, mailbox.tune.gain_db, diag);
+    }
+#endif
     case S2_AMT_LITE_CONFIGURE:
         if (mailbox.state == S2_AMT_LITE_RUNNING) {
             s2_amt_lite_rxdfe_stop();

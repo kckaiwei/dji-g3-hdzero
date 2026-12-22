@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* The way from the air to the panel, simulated with the real beam.h and genlock.h:
- *   cc -O2 -Iview test/genlock_test.c -lm -o /tmp/genlock_test && /tmp/genlock_test
+ *   cc -O2 -Iview test/genlock_test.c -lm -o genlock_test && ./genlock_test
  * Rows come as measured in a recording (first row 256 us after the beginning, 177.85 us each), in USB blocks of 783 us;
  * decoding 122 us a row (11 ms a picture in the goggles' log), now and then held up. Wait: from a row complete on the air
  * to the panel's first pass over it. */
@@ -16,6 +16,7 @@ typedef struct { int rows, lines, every; double from, row, sym, dec, pic; } mode
 static const mode_t_ P720 = { 90, 12, 1, 17, 4.544, 39.11, 122, 2983.0 * 1056 / 27 / 7 };
 static const mode_t_ P1080_30 = { 135, 8, 2, 34, 6.06, 39.11, 150, 3409.0 * 1056 / 27 / 4 };
 static const mode_t_ P540_60 = { 67, 16, 1, 38, 3.43, 61.87, 150, 808.1 * 1056 / 17.06667 / 3 };
+static const mode_t_ P540_90 = { 67, 16, 1, 38, 3.672, 39.11, 150, 3125.0 * 1056 / 27 / 11 };     /* 90.00 pictures a second */
 static const mode_t_ *M = &P720;
 #define ROWS     (M->rows)
 #define PIC_US   (M->pic)
@@ -58,7 +59,7 @@ static double nap_late(double block, double grid) {
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static int cmp(const void *a, const void *b) { const double x = *(double *)a, y = *(double *)b; return x < y ? -1 : x > y; }
-typedef struct { double mean, p99, top, mid, bot, sync, tail, late, rep, set_s, slack, ppm, last_set, after, req, counted; int sets, off, hz100, held, set; } res_t;
+typedef struct { double mean, p99, top, mid, bot, sync, tail, late, rep, set_s, slack, ppm, last_set, after, req, counted, uneven, lost, steady; int sets, off, hz100, held, set; } res_t;
 
 /* lock: 0 the panel's 100 Hz, 1 genlock; margin: for 100 Hz; ppm, warm: the camera's clock, and how much it slows down with
  * a time constant of 60 s; cut: no pictures for `away` from this second on; hold: mean of the hold-ups, us */
@@ -66,12 +67,12 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
     rs = seed * 7919ULL + 1; for (int i = 0; i < 8; i++) rnd();
     res_t R = { 0 };
     genlock_t g; memset(&g, 0, sizeof g);
-    double back = 1e18, as = 0; long an = 0;                    /* after: the mean from 10 s after the cut on */
+    double back = 1e18, as = 0, lm = 0; long an = 0, ln = 0;                    /* after: the mean from 10 s after the cut on */
     beam_t bm; memset(&bm, 0, sizeof bm);
     double vs = rnd() * 10000, per = 9991.92, row = 8.986, shown_from = 0;
     const double grid = 21152 / 27.0, gridp = rnd() * grid;
     double busy = 0, air = 20000 + rnd() * 16667; const double t0 = air; double  last_sync = 0, watch = 0;
-    long n = 0, tears = 0, reps = 0, np = 0; double sum = 0, st = 0, sm = 0, sb = 0, ssync = 0, stail = 0;
+    long n = 0, tears = 0, reps = 0, np = 0, np2 = 0, uneven = 0, lost = 0; double sum = 0, st = 0, sm = 0, sb = 0, ssync = 0, stail = 0;
     static double *all; static long cap; if (!all) all = malloc((cap = 8000000) * sizeof *all);
     for (long pic = 0; air < secs * 1e6; pic++) {
         const double t = air * 1e-6;
@@ -132,6 +133,8 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
             const double want = sync - last_sync;
             if (lock && g.set && want > (M->every + 0.5) * per) reps++;
         }
+        /* pacing, whatever the panel: a picture that stays for more or fewer refreshes than `every`, or is never seen */
+        if (pic > 60 && last_sync > 0 && (!lock || is_lock)) { np2++; if (sync <= last_sync) lost++; else if (fabs((sync - last_sync) / per - M->every) > 0.5) uneven++; }
         /* a picture that the next one overtakes is not seen; its rows do not count */
         if (pic > 60 && (!lock || is_lock) && sync > last_sync) {
             int tore = 0;
@@ -142,6 +145,7 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
                 if (n < cap) all[n] = w;
                 n++; sum += w;
                 if (air > back + 10e6) { an++; as += w; }
+                if (is_lock) { ln++; lm += w; }
                 if (r == 0) st += w; if (r == ROWS / 2 - 1) sm += w; if (r == ROWS - 1) sb += w;
             }
             R.counted += done[ROWS - 1] > sync + beam_last(gl_runs(&g, &bm));        /* as the log's late */
@@ -177,6 +181,8 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
     R.top = st / np / 1e3; R.mid = sm / np / 1e3; R.bot = sb / np / 1e3; R.sync = ssync / np / 1e3; R.tail = stail / np / 1e3;
     R.late = 100.0 * tears / np; R.rep = 100.0 * reps / np; R.off = g.off; R.slack = g.slack / 1e3; R.ppm = gl_ppm(&g);
     R.req = g.req / 1e3; R.counted *= 100.0 / np; R.set = g.set;
+    R.steady = ln ? lm / ln / 1e3 : 0;
+    R.uneven = np2 ? 100.0 * uneven / np2 : 0; R.lost = np2 ? 100.0 * lost / np2 : 0;
     return R;
 }
 static void show(const char *s, res_t r) {
@@ -318,6 +324,31 @@ int main(int ac, char **av) {
         e = run(1, 0, 5, 0, 0, hold, 300, 1); show("the same, stored rate 8 ppm off", e);
         CHECK(e.set_s < 4 && e.sets <= 2 && !e.off && !e.hz100 && e.late < 2.0 && e.mean < o.mean, "%s, stored rate", OTHER[i].b);
         stored = 1e9;
+    }
+    /* 540p90: 90 pictures a second. At the panel's 100 Hz one in nine stays for two refreshes (a beat of 10 Hz), and each waits 0 to
+     * 10 ms more; at 90 Hz (dev.conf panel_90, gl_can) every one stays for one. The timing lies between the panel's 100 and 60 Hz ones. */
+    M = &P540_90;
+    {
+        int h9, v9; gl_timing(PIC_US, ROW_US / M->lines, &h9, &v9);
+        const double long9 = (h9 * (double)v9 / BEAM_PIXELS / PIC_US - 1) * 1e6;
+        printf("540p90: panel %dx%d, %.4f Hz, a row %.2f us, %.1f ppm long\n", h9, v9, BEAM_PIXELS * 1e6 / (h9 * (double)v9), h9 / BEAM_PIXELS, long9);
+        CHECK(v9 >= GL_V_MIN && v9 <= GL_V_TOP && h9 >= 2135 && h9 <= 3465 && long9 > 0 && long9 < 9, "540p90 timing %dx%d", h9, v9);
+        CHECK(gl_can(PIC_US, 1) && !gl_can(PIC_US, 0) && gl_can(P720.pic, 0) && gl_can(P1080_30.pic / 2, 0) && gl_can(P540_60.pic, 0) && !gl_can(10000, 1), "gl_can");
+        const res_t o = run(0, BEAM_MARGIN, 5, 0, 0, hold, 300, 1); show("540p90, 100 Hz", o);
+        const res_t e = run(1, 0, 5, 0, 0, hold, 300, 1); show("540p90, genlock 90 Hz", e);
+        printf("540p90 pacing: 100 Hz %.1f %% of the pictures uneven, %.2f %% never seen; 90 Hz %.2f %%, %.2f %%; mean once at 90 Hz %.2f ms\n", o.uneven, o.lost, e.uneven, e.lost, e.steady);
+        CHECK(o.uneven > 8 && o.uneven < 14, "100 Hz: one in nine stays twice, %.1f %%", o.uneven);
+        CHECK(e.sets == 1 && !e.off && e.rep < 0.5 && e.late < 1.0 && e.steady < o.mean - 1.5 && e.uneven < 0.5 && e.lost < 0.5, "540p90, genlock: %.2f ms (%.2f), uneven %.2f %%", e.mean, o.mean, e.uneven);
+        stored = 13;
+        const res_t f = run(1, 0, 5, 0, 0, hold, 300, 1); show("the same, stored rate 8 ppm off", f);
+        CHECK(f.set_s < 4 && f.sets <= 2 && !f.off && !f.hz100 && f.late < 2.0 && f.mean < o.mean, "540p90, stored rate");
+        stored = 1e9;
+        for (int s = 0; s < 4; s++) {
+            ground = s < 2 ? 0 : 1;
+            const res_t w = run(1, 0, s & 1 ? -30 : 30, 8, 0, hold, 300, 10u + s); show("540p90, camera warms up", w); printf("  mean once at 90 Hz %.2f ms, uneven %.2f %%\n", w.steady, w.uneven);
+            CHECK(w.sets <= (ground ? 3 : 1) && !w.off && !w.hz100 && w.late < 2.0 && w.mean < o.mean - 1.5, "540p90 warm: %d sets, %.2f ms", w.sets, w.mean);
+        }
+        ground = 1;
     }
     M = &P720;
     int worst = 0; double mx = 0; for (unsigned s = 0; s < 40; s++) { res_t e = run(1, 0, rnd() * 80 - 40, rnd() * 10, 0, hold, 120, 100u + s); if (e.sets > worst) worst = e.sets; if (e.mean > mx) mx = e.mean; CHECK(!e.off, "seed %u", s); }

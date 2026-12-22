@@ -2,6 +2,8 @@
 
 OpenOFDM is a [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod. It runs on **tinkerglass 0.4.0**, the version the tinkerglass web app ships today.
 
+This page is for the **Goggles 3**. For the **Goggles N3** (firmware `01.00.0900`) see [BUILD-N3.md](BUILD-N3.md).
+
 > [!WARNING]
 > Goggles 3 have no known way to be reflashed if something goes badly wrong. Read tinkerglass' [safety notes](https://github.com/tinkerglass-org/tinkerglass/blob/v0.4.0/docs/safety.md) first. You do this at your own risk. Never fly with this mod: fly with goggles of the video system, the Goggles 3 only watch.
 

@@ -168,7 +168,40 @@ int main(void) {
         }
     }
 
+    /* odd_rows: without any marks (a recording without them, "Hide" while every symbol is doubted alike) a row with blocks
+     * coded as no encoder does has its other broken blocks hidden too; a row without such blocks is left as it came, and
+     * so is everything with odd_rows off */
+    {
+        static uint8_t odd[22];
+        int found = 0;
+        for (int t = 0; t < 100000 && !found; t++) {
+            for (int i = 0; i < 22; i++) odd[i] = (uint8_t)(rnd() & 15u);
+            found = ofdm_luma_odd(OFDM_MODES[0], odd);
+        }
+        memset(cells, 0, CELLS);
+        CHECK(found && !ofdm_luma_odd(OFDM_MODES[0], cells));
+        c.whole_rows = 0;
+        for (int on = 0; on < 2; on++) {
+            c.odd_rows = on;
+            for (int k = 0; k < 2; k++) { memset(cells, 0, CELLS); scene(&got, 0); hide(&c, &got, OFDM_CONCEAL_SIGNS); }
+            memset(cells, 0, CELLS);
+            for (int u = 50; u < 58; u++) memcpy(cells + 40 * ROW + u * 62, odd, 22);              /* row 40: 8 odd blocks */
+            scene(&want, 0); got = want;
+            for (int k = 0; k < 10; k++) { paint(&got, 40 * 120 + 4 + 9 * k, 255); paint(&got, 70 * 120 + 4 + 9 * k, 255); }
+            hide(&c, &got, OFDM_CONCEAL_SIGNS);
+            int left40 = 0, left70 = 0;
+            for (int k = 0; k < 10; k++) {
+                left40 += got.y[(40 * 8 + 4) * W + (4 + 9 * k) * 8 + 4] == 255;
+                left70 += got.y[(70 * 8 + 4) * W + (4 + 9 * k) * 8 + 4] == 255;
+            }
+            CHECK(left70 == 10);
+            CHECK(on ? left40 == 0 : left40 == 10);
+        }
+        c.odd_rows = 0;
+    }
+
     c.whole_rows = 1;                           /* (with whole rows too) */
+    c.odd_rows = 1;
     /* every mode, marks of every kind, rows cut short or out of order: stays inside its memory (build with -fsanitize=address) */
     for (int m = 0; m < OFDM_NUM_MODES; m++) for (int kind = 0; kind < 3; kind++) {
         const ofdm_mode_t *const mo = OFDM_MODES[m];

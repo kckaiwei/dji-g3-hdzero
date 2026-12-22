@@ -43,6 +43,7 @@ void ofdm_datalink_reset(ofdm_datalink_t *dl) {
     dl->nb = 0;
     dl->fill = 0;
     dl->bad_sync = 0;
+    dl->dry = 0;
     dl->nbuf = 0;
     dl->osd.status_repeats = 0;
 }
@@ -136,14 +137,24 @@ static void dl_byte(ofdm_datalink_t *dl, uint8_t v) {
 static void dl_block(ofdm_datalink_t *dl) {
     int place = dl->place;
     dl->place = (place + 1) % 8;
+    int ok = 1, flipped = 1;
     for (int i = 0; i < 6; i++) {
-        if (dl->blk[2 + i] != (DL_SYNC[i] ^ (uint8_t)(place == 0))) {
-            if (++dl->bad_sync == 4) dl->synced = 0;
-            return;
-        }
+        const uint8_t want = DL_SYNC[i] ^ (uint8_t)(place == 0);
+        ok &= dl->blk[2 + i] == want;
+        flipped &= dl->blk[2 + i] == (want ^ 1u);
+    }
+    /* the marks of the block that starts the eight, where another was expected: the count slipped, take this as the first.
+     * Without it the place stayed wrong while every block passed, and the OSD stood still for up to 16 s in flight. */
+    if (!ok && flipped && place != 0) { place = 0; dl->place = 1; ok = 1; }
+    if (!ok) {
+        if (++dl->bad_sync == 4) dl->synced = 0;
+        return;
     }
     dl->bad_sync = 0;
     if (!(dl->blk[0] && dl->blk[1])) return; /* idle */
+    /* blocks with data, but not one good packet in 64 of them: out of step in a way the marks do not show; look anew */
+    if (dl->osd.packets != dl->dry_packets) { dl->dry_packets = dl->osd.packets; dl->dry = 0; }
+    else if (++dl->dry >= 64) { dl->dry = 0; dl->synced = 0; dl->nb = 0; dl->nbuf = 0; return; }
     const uint8_t *idle = OFDM_DL_IDLE[place];
     uint8_t pay[120];
     for (int i = 0; i < 120; i++)

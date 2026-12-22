@@ -41,7 +41,7 @@ static unsigned rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; retur
 static float uni(void) { return (float)(rnd() & 0xffff) / 65536.0f; }
 static float gau(void) { return sqrtf(-2.0f * logf(uni() + 1e-6f)) * cosf(6.2831853f * uni()); }
 static int calls;
-static void poll_count(void *c) { (void)c; calls++; }
+static int poll_count(void *c) { (void)c; calls++; return 0; }
 
 /* Two paths per antenna; the second one fd Hz off the first, and every antenna with a phase rate of its own */
 static float delay = 0.0f, fd = 0.0f, noise = 0.0f, off_g = 0.0f;

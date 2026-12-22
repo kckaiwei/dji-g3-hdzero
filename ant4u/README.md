@@ -37,5 +37,11 @@ are read from `/cali/sdr/nvram/amt.bin` (read only) and sent, and the analog DC 
 `OFDM_NO_RC_CAL=1`, `OFDM_NO_AMT_TRIM=1` and `OFDM_NO_DCOC=1` leave a step out. His other view changes (17 MS/s narrow
 band, the HUD bars per antenna) are not taken: the engine receives the wide band only, as `DSP 4 antennas`.
 
+**N3 build.** `l1c_ofdm4n.bin` is `hook/l1c_ofdm.c` built with `-DS2_BOARD_N3`, a second change to the upstream files:
+`hook/l1c/rfic.c` swaps the two RF chips, takes the frequency-dependent values from `hook/l1c/rfic_n3.h` (table from
+upstream `7d250a6`) and writes the N3's channel enable and bank 5/7 values (`../docs/N3-L1C-MAP.md`). Without the define
+the image is byte for byte the same as before. `../test/n3_l1c_test.c` runs the driver for both. On the N3 it is loaded only
+by the test key `s2_live=1` (and the `s2_*` load tests).
+
 Tests: `../test/upstream_cal_test.c`, `../test/upstream_tune_test.c`, `../test/upstream_host_test.c`. Never run on the
 radio here.

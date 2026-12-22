@@ -58,4 +58,8 @@ static inline int agc_step(agc_t *a, uint32_t peak, uint32_t epoch, uint64_t now
     if (ng != g) { agc_reset(a, now); a->waits = 1; }
     return ng;
 }
+
+static inline int agc_limit_gain_step(int from, int proposed) {
+    return proposed > from + 3 ? from + 3 : proposed;
+}
 #endif

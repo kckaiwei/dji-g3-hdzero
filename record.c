@@ -35,6 +35,7 @@
 
 #include "rec_times.h"
 #include "record.h"
+#include "tg_sym.h"
 #include "stock_ui.h"
 #include "view/cells_rec.h"
 #include "view/rec_mode.h"
@@ -224,6 +225,19 @@ void ofdm_record_files(const char *run)
     snprintf(g_recorder, sizeof g_recorder, "%.200s/%s", run, RECORDER_FILE);
 }
 
+/* How long the lossless recording runs, for DJI's REC counter while it is the only one (stock_ui.c): DJI's recorder is
+ * idle then and its counter would stay at 0:00. Counted from the round it was first seen, also when DJI's ran beside it. */
+static int64_t g_cells_t0;              /* ms, monotonic; 0: none runs */
+static volatile int g_cells_secs = -1;  /* -1: not REC_CELLS */
+static int64_t mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static void cells_clock(int runs, int only)
+{
+    const int64_t now = mono_ms();
+    if (!runs) g_cells_t0 = 0;
+    else if (!g_cells_t0) g_cells_t0 = now > 0 ? now : 1;
+    __atomic_store_n(&g_cells_secs, runs && only ? (int)((now - g_cells_t0) / 1000) : -1, __ATOMIC_RELAXED);
+}
+
 /* To the viewer; now and then again, the file may be gone */
 static void tell(int v)
 {
@@ -289,6 +303,8 @@ static int ask(int want, int by)
 
 int ofdm_record_press(int trigger, int long_press)
 {
+    TG_LOG(H, TG_INFO, "record key: trigger %d%s, recorder %s, ours %d", trigger, long_press ? " (long)" : "",
+           R.get ? "found" : "missing", ofdm_stock_ui_active());
     if (!R.get || !ofdm_stock_ui_active()) return 0;
     if (!long_press && trigger != BY_MOTOR_UP && trigger != BY_MOTOR_OFF) {
         pthread_mutex_lock(&g_mu);
@@ -303,7 +319,7 @@ __attribute__((visibility("default")))
 void _ZN11GlassCoolie27handleRecordCaptureKeyEventEbh(void *self, _Bool long_press, unsigned char trigger)
 {
     static void (*real)(void *, _Bool, unsigned char);
-    if (!real) real = (void (*)(void *, _Bool, unsigned char))dlsym(RTLD_NEXT, "_ZN11GlassCoolie27handleRecordCaptureKeyEventEbh");
+    if (!real) real = (void (*)(void *, _Bool, unsigned char))tg_sym_next("_ZN11GlassCoolie27handleRecordCaptureKeyEventEbh", NULL);
     if (!ofdm_record_press(trigger, long_press) && real) real(self, long_press, trigger);
 }
 
@@ -364,9 +380,14 @@ void ofdm_record_step(int on, int sw, int refresh)
     step(on, sw, refresh);
     if (state() != IDLE) g_starts = 0;
     else if (g_starts > 0) g_starts--;
-    tell(state() != IDLE || g_starts > 0 ? REC_RUNS : g_gate.pending ? REC_WAITS : cells_runs() ? REC_CELLS : REC_OFF);
+    const int cells = cells_runs(), word = state() != IDLE || g_starts > 0 ? REC_RUNS : g_gate.pending ? REC_WAITS :
+                                               cells ? REC_CELLS : REC_OFF;
+    tell(word);
+    cells_clock(cells, word == REC_CELLS);
     pthread_mutex_unlock(&g_mu);
 }
+
+int ofdm_record_cells_secs(void) { return __atomic_load_n(&g_cells_secs, __ATOMIC_RELAXED); }
 
 void ofdm_record_start(const tg_host *host)
 {
@@ -374,12 +395,12 @@ void ofdm_record_start(const tg_host *host)
     char run[200] = "";
     if (host->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) > 0) snprintf(g_wish, sizeof g_wish, "%s/" CELLS_WISH, run);
     if (host->path(TG_PATH_KIND_CONFIG, NULL, g_conf, sizeof g_conf) <= 0) g_conf[0] = 0;
-    void *get = dlsym(RTLD_DEFAULT, "_ZN13RecordManager11getInstanceEv");
-    *(void **)&R.start = dlsym(RTLD_DEFAULT, "_ZN13RecordManager11startRecordEv");
-    *(void **)&R.stop = dlsym(RTLD_DEFAULT, "_ZN13RecordManager10stopRecordEv");
-    *(void **)&R.state = dlsym(RTLD_DEFAULT, "_ZN13RecordManager11getRecStateEv");
-    *(void **)&E.get = dlsym(RTLD_DEFAULT, "media_recorder_get_param");
-    *(void **)&E.set = dlsym(RTLD_DEFAULT, "media_recorder_set_param");
+    void *get = tg_sym("_ZN13RecordManager11getInstanceEv");
+    *(void **)&R.start = tg_sym("_ZN13RecordManager11startRecordEv");
+    *(void **)&R.stop = tg_sym("_ZN13RecordManager10stopRecordEv");
+    *(void **)&R.state = tg_sym("_ZN13RecordManager11getRecStateEv");
+    *(void **)&E.get = tg_sym("media_recorder_get_param");
+    *(void **)&E.set = tg_sym("media_recorder_set_param");
     if (get && R.start && R.stop && R.state) *(void **)&R.get = get;
     else TG_LOG(H, TG_WARN, "no recording while OpenOFDM runs: missing symbols");
 }

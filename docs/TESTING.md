@@ -2,6 +2,8 @@
 
 Best is a tester who has **both** goggles: Goggles 3 with this mod, and the video system's own goggles. Both can receive the same quad at the same time, so every comparison is fair.
 
+The steps below are for the Goggles 3. Goggles N3 tests are on the bench only: see [BUILD-N3.md](BUILD-N3.md).
+
 ## Before you start
 
 - **Fly with the system's own goggles, never with the mod.** The Goggles 3 only lie next to you and record.

@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "hud.h"
+#include "screen.h"
 #include "rec_mode.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -113,7 +114,9 @@ static int g_battery;
 int hud_battery_known(void) { return __atomic_load_n(&g_battery, __ATOMIC_RELAXED); }
 
 void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *shown, g3h_params_t *out) {
-    static const int ROW[4] = { G3H_R0, G3H_R1, G3H_A2, G3H_A3 };
+    /* by mask bit; A2 and R0 are the left ones, which on the N3 come second */
+    static const int ROW[4] = { [0 ^ TG_ANTS_HUD_SWAP] = G3H_R0, [1 ^ TG_ANTS_HUD_SWAP] = G3H_R1,
+                                [2 ^ TG_ANTS_HUD_SWAP] = G3H_A2, [3 ^ TG_ANTS_HUD_SWAP] = G3H_A3 };
     memset(out, 0, sizeof *out);
     out->side = set->hud_side;
     out->vpos = set->hud_vpos;
@@ -124,7 +127,9 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
     for (int a = 0; a < 4; a++) {
         if ((in->ants >> a) & 1u) out->used |= 1u << ROW[a];
     }
-    out->shown = set->diversity
+    /* every antenna whose meter is read, not only with diversity on: "strongest" still has all four receivers on */
+    const int meters = set->diversity || (in->ant_pwr[0] | in->ant_pwr[1] | in->ant_pwr[2] | in->ant_pwr[3]) != 0u;
+    out->shown = meters
         ? ((1u << G3H_A2) | (1u << G3H_A3) | (1u << G3H_R0) | (1u << G3H_R1))
         : (out->used ? out->used : (1u << G3H_A2));
     snprintf(out->channel, sizeof out->channel, "%.2s", in->channel[0] ? in->channel : "--");
@@ -135,7 +140,8 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
         return;
     }
     out->cvbs_ok = 1;
-    settle(&shown->db, in->signal_db, 1);
+    if (in->signal_db == HUD_DB_NONE) shown->db = HUD_DB_NONE;
+    else settle(&shown->db, in->signal_db, 1);
     settle(&shown->evm10, in->evm_db_x10, 10);
     out->sig_db = shown->db;
     int bars = shown->evm10 < -165 ? 4 : shown->evm10 < -135 ? 3 : shown->evm10 < -105 ? 2 : 1;
@@ -151,7 +157,7 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
             if (in->ant_pwr[a] > active_pwr) active_pwr = in->ant_pwr[a];
         }
     }
-    if (set->diversity && active_pwr > 0u) {
+    if (meters && active_pwr > 0u && shown->db != HUD_DB_NONE) {
         for (int a = 0; a < 4; a++) {
             if ((in->ants >> a) & 1u) continue;
             if (in->ant_pwr[a] == 0u) { out->bars[ROW[a]] = 0; continue; }
@@ -268,6 +274,7 @@ static int recorder_word(int *ll) {
 
 static void *run(void *arg) {
     (void)arg;
+    pthread_setname_np(pthread_self(), "oo_hud");
     const struct sched_param sp = { 0 };
     pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
     setpriority(PRIO_PROCESS, 0, 10);
@@ -307,17 +314,19 @@ static void *run(void *arg) {
         const int rec = set.warnings != WARNINGS_ALL || word < 0 || set.recording == OFDM_REC_OFF ? -1 : dji_wanted && warn_rec(word) >= 0 ? dji : warn_rec(word);
         const warn_in_t wi = { .level = set.warnings, .locked = in.locked, .evm10 = in.evm_db_x10, .armed = in.armed, .rec_switch = in.rec_switch,
                                .rec = rec, .card_mb = card_mb, .batt_pct = in.batt_pct, .batt_charging = in.batt_charging,
-                               .lost = in.lost, .dji = dji, .dji_wanted = dji_wanted };
+                               .lost = in.lost, .held = in.held, .dji = dji, .dji_wanted = dji_wanted,
+                               .ll_no_card = cells_rec_no_card(mono_us()) };
         const unsigned w = warn_step(&warn, &wi);
         if (w != warned) fprintf(stderr, "hud: warnings 0x%02x (evm %.1f, armed %d, switch %d, recorder %d, card %ld MB, battery %d)\n", w,
                                  wi.evm10 * 0.1, wi.armed, wi.rec_switch, wi.rec, wi.card_mb, wi.batt_pct);
         warned = w;
-        char toast[48], rec_s[48];
+        char toast[48];
         toast_now(toast, sizeof toast);
-        rec_label(rec_s, sizeof rec_s, kind, card_mb);
-        const hud_card_t card = warn_card_draw_all(&g_cache, w, toast, rec_s);
+        /* DJI's camera view has the screen (screen_away): no card over it, and the UI shows its own battery */
+        const int away = screen_is_away();
+        const hud_card_t card = away ? (hud_card_t){ 0 } : warn_card_draw_held(&g_cache, w, toast, NULL, in.held_s)   /* no REC line: DJI's own counter runs */;
         const int published = hud_publish(&out, &card) >= 0;
-        __atomic_store_n(&g_battery, published && g_cache.main_valid && batt.pct >= 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_battery, !away && published && g_cache.main_valid && batt.pct >= 0, __ATOMIC_RELAXED);
         if (wait_quit()) break;
     }
     __atomic_store_n(&g_battery, 0, __ATOMIC_RELAXED);

@@ -28,7 +28,7 @@ typedef struct {
     uint64_t          held;
     float             snr_db;
     const ofdm_mode_t *mode;
-    uint64_t          track_us, rot_us, eq_us, wait_us;
+    uint64_t          track_us, rot_us, eq_us, wait_us, fit_us;
     link_evm_t        evm;
 } ofdm_status_t;
 
@@ -38,8 +38,12 @@ typedef void (*ofdm_row_cb_t)(void *ctx, int row, const uint8_t *row_cells, size
 
 typedef struct ofdm_frontend ofdm_frontend_t;
 
+/* A line for the log of what the pictures were like since the last call, then counted afresh */
+int ofdm_frontend_diag(ofdm_frontend_t *fe, char *out, size_t cap);
+
 ofdm_frontend_t *ofdm_frontend_create(uint32_t in_hz, double offset_hz, int avg_cycles, ofdm_band_t band);
 void            ofdm_frontend_destroy(ofdm_frontend_t *fe);
+int             ofdm_frontend_spectrum(const ofdm_frontend_t *fe, float out[16]);
 void            ofdm_frontend_push(ofdm_frontend_t *fe, const int16_t *iq, size_t pairs,
                                   ofdm_frame_cb_t on_frame, void *ctx);
 void            ofdm_frontend_push_resampled(ofdm_frontend_t *fe, const ofdm_cf_t *y, size_t n,

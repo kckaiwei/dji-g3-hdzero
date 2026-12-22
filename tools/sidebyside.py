@@ -341,12 +341,20 @@ def fine(A, B, geo, ia, ib, half=20):
 
 # ---------------------------------------------------------------- common clock
 
-def own_ticks(clip):
-    """Number each frame of the reference on the 1/60 s source clock, gaps included."""
+def nominal(fps):
+    """The camera's rate a file's rate belongs to: 90 (HDZero 540p90) or 60. A file of fewer, such as DJI's of
+    about 50, says nothing about it: 60 then, unless --source-fps tells."""
+    return 90 if 75 < fps < 105 else 60
+
+
+def own_ticks(clip, fps_src=None):
+    """Number each frame of the reference on the source clock (1/60 s, 1/90 s for 540p90), gaps included."""
     g = np.diff(clip.pts)
     run = g[(g > 0.5 * clip.gap) & (g < 1.5 * clip.gap)]
     fps = 1 / run.mean()
-    if not 55 < fps < 65:
+    if fps_src:
+        fps = float(fps_src)
+    elif not (55 < fps < 65 or 85 < fps < 95):
         fps = 60.0
     t = np.zeros(clip.n, int)
     phase = clip.pts[0]
@@ -358,15 +366,16 @@ def own_ticks(clip):
     return t, fps
 
 
-def steadiness(clip):
-    """How believable the file's clock is for a 60 fps source (lower is better)."""
+def steadiness(clip, fps_src=None):
+    """How believable the file's clock is for a 60 fps (or 90 fps) source (lower is better)."""
     g = np.diff(clip.pts)
-    return abs(np.log(60 * clip.gap)) + (np.abs(g - clip.gap) > 0.3 * clip.gap).mean()
+    rate = fps_src or nominal(1 / clip.gap)
+    return abs(np.log(rate * clip.gap)) + (np.abs(g - clip.gap) > 0.3 * clip.gap).mean()
 
 
 def build(O, R, idx, pos, fps_src=None):
     """Tick tables: which frame of the reference R and of the other clip O shows source frame t."""
-    tr, fps = own_ticks(R)
+    tr, fps = own_ticks(R, fps_src)
     # frames of O between two R frames that follow each other without a gap in R's file: R lost them silently
     # (count what sits between, but a single one is only possible per half position)
     extra = np.zeros(R.n, int)
@@ -454,7 +463,7 @@ def certainty(A, B, geo, tab, idx, pos, cs, centre, half, sim):
     return w, best or (0.0, 0)
 
 
-def analyse(pa, pb, clock='auto', log=print, start_a=None, start_b=None):
+def analyse(pa, pb, clock='auto', log=print, start_a=None, start_b=None, fps_src=None):
     log('reading %s' % pa)
     A = Clip(pa, start_a)
     log('reading %s' % pb)
@@ -463,7 +472,7 @@ def analyse(pa, pb, clock='auto', log=print, start_a=None, start_b=None):
         log('  %s: %dx%d, %d frames, %.1f s, usual frame gap %.1f ms, %d repeated pictures%s'
             % (os.path.basename(c.path), c.info['w'], c.info['h'], c.n, c.pts[-1] - c.pts[0], c.gap * 1000,
                c.dup.sum(), ', %d decoder errors' % c.errors if c.errors else ''))
-    ref = clock if clock != 'auto' else ('a' if steadiness(A) < steadiness(B) else 'b')
+    ref = clock if clock != 'auto' else ('a' if steadiness(A, fps_src) < steadiness(B, fps_src) else 'b')
     O, R = (B, A) if ref == 'a' else (A, B)       # O is matched to the reference R
     log('  clock: %s' % os.path.basename(R.path))
     c = coarse(O, R, log)
@@ -483,7 +492,7 @@ def analyse(pa, pb, clock='auto', log=print, start_a=None, start_b=None):
         geo = refine_geo(O, R, res[0][pick], res[1][pick] // 2, geo, log)
         res = fine(O, R, geo, res[0][::24], res[1][::24] // 2)
     idx, pos, sim, cs, centre, half = res
-    tab = build(O, R, idx, pos)
+    tab = build(O, R, idx, pos, fps_src)
     win, (mc, mlag) = certainty(O, R, geo, tab, idx, pos, cs, centre, half, sim)
     off = [w for w in win if w[0] != 0]
     sharp = float(np.median([w[1] for w in win])) if win else 0
@@ -510,7 +519,7 @@ def analyse(pa, pb, clock='auto', log=print, start_a=None, start_b=None):
     sa, ta = speed(A, fa)
     sb, tb = speed(B, fb)
     g = geo if ref == 'b' else (1 / geo[0], 1 / geo[1], -geo[2] / geo[0], -geo[3] / geo[1])   # A -> B
-    return dict(A=A, B=B, fa=fa, fb=fb, n=tab['n'], fps=tab['fps'], geo=g, ref=ref, silent=tab['silent'],
+    return dict(A=A, B=B, fa=fa, fb=fb, n=tab['n'], fps=tab['fps'], rate=nominal(tab['fps']), geo=g, ref=ref, silent=tab['silent'],
                 speed_a=sa, speed_b=sb, start_a=ta, start_b=tb, sim=med, level=level, sharp=sharp,
                 windows=len(win), windows_off=len(off), motion=mc, motion_lag=mlag,
                 unique=c['score'] / max(c['second'], 1e-6), checks=win, res=(idx, pos, sim), coarse=c)
@@ -591,8 +600,9 @@ def broken(m, log):
     if have.sum() < 30:
         return np.zeros(n), np.zeros(n), have
     usual = np.zeros_like(D)                      # what this cell differs by anyway, over +-2 s
+    s2 = 2 * m.get('rate', 60)                    # ticks in 2 s
     for t in range(0, n, 30):
-        win = D[max(0, t - 120):t + 150]
+        win = D[max(0, t - s2):t + s2 + 30]
         with np.errstate(all='ignore'):
             usual[t:t + 30] = np.nan_to_num(np.nanmedian(win, axis=0), nan=1e3)
     calm = np.maximum(EA, EB)
@@ -606,8 +616,8 @@ def broken(m, log):
     ua, ub = np.full_like(EA, np.inf), np.full_like(EB, np.inf)
     for t in range(0, n, 30):
         with np.errstate(all='ignore'):
-            ua[t:t + 30] = np.nan_to_num(np.nanmedian(EA[max(0, t - 120):t + 150], axis=0), nan=1e3)
-            ub[t:t + 30] = np.nan_to_num(np.nanmedian(EB[max(0, t - 120):t + 150], axis=0), nan=1e3)
+            ua[t:t + 30] = np.nan_to_num(np.nanmedian(EA[max(0, t - s2):t + s2 + 30], axis=0), nan=1e3)
+            ub[t:t + 30] = np.nan_to_num(np.nanmedian(EB[max(0, t - s2):t + s2 + 30], axis=0), nan=1e3)
     both = und & ~more_a & ~more_b & (EA > 1.5 * ua) & (EB > 1.5 * ub)
     ba = hit & (to_a | (und & more_a) | both)
     bb = hit & (to_b | (und & more_b) | both)
@@ -684,7 +694,8 @@ def render(m, q, args, log):
     lib.text(base, 'Same moment, matched by picture content. This does NOT show latency.',
              (W // 2, H - int(15 * u)), int(22 * u), lib.INK2, 400, 'center')
     y0 = head + ph + (zh + gap if zh else 0)
-    out = lib.Writer(args.out, W, H, 60, args.crf)
+    rate = m.get('rate', 60)                   # the source clock: one tick a picture
+    out = lib.Writer(args.out, W, H, rate, args.crf)
     ra = frames_at(A, m['fa'], size=size(A), pix='bgr24')
     rb = frames_at(B, m['fb'], size=size(B), pix='bgr24')
     cur, zcur = [None, None], [None, None]
@@ -694,7 +705,7 @@ def render(m, q, args, log):
     csum = [np.cumsum(s) for s in share]
     cn = np.cumsum(m['have'])
     tables = (m['fa'], m['fb'])
-    span = 300                                 # ticks in the strip
+    span = 5 * rate                            # ticks in the strip: 5 s
     t_from, t_to = args.range
     for (t, a), (_, b) in zip(ra, rb):
         if t >= t_to:
@@ -756,8 +767,8 @@ def render(m, q, args, log):
             cv2.rectangle(img, (xl, yl - int(15 * u)), (xl + int(14 * u), yl + 2), cols[k], -1)
             lib.text(img, 'broken part of the picture (bar height)', (xl + int(24 * u), yl), int(20 * u), lib.INK2)
         out.write(img)
-        if (t - t_from) % 600 == 599:
-            log('  %d of %d s' % ((t - t_from + 1) // 60, (t_to - t_from) // 60))
+        if (t - t_from) % (10 * rate) == 10 * rate - 1:
+            log('  %d of %d s' % ((t - t_from + 1) // rate, (t_to - t_from) // rate))
     out.close()
 
 
@@ -781,7 +792,7 @@ def summary(m, q, la, lb):
 
 
 DEFS = """how the numbers are counted (the same rule for both files):
-  Source frames  the common part on the 60 fps clock of the better file, plus frames that only the other file has.
+  Source frames  the common part on the 60 fps clock (90 for 540p90) of the better file, plus frames that only the other file has.
   Missing frames source frames for which a file has no picture of its own. A repeated picture counts as missing.
                  This is about the recording. The goggles may well have shown the frame.
                  A frame missing in both without a trace in the timestamps cannot be seen.
@@ -804,7 +815,9 @@ def main():
     ap.add_argument('--dur', type=float, help='seconds to render')
     ap.add_argument('--skip-a', type=float, help='ignore the first seconds of A')
     ap.add_argument('--skip-b', type=float, help='ignore the first seconds of B')
-    ap.add_argument('--clock', choices=('auto', 'a', 'b'), default='auto', help='file whose timestamps are the real time (auto: the steadier 60 fps one)')
+    ap.add_argument('--clock', choices=('auto', 'a', 'b'), default='auto', help='file whose timestamps are the real time (auto: the steadier 60 or 90 fps one)')
+    ap.add_argument('--source-fps', type=float, help='the camera\'s rate, e.g. 90 for 540p90 when neither file has all its pictures '
+                    '(auto: from the clock file, 60 unless it runs at about 90)')
     ap.add_argument('--width', type=int, default=2560)
     ap.add_argument('--crf', type=int, default=18)
     ap.add_argument('--json', help='write the numbers and the frame table to this file')
@@ -816,7 +829,7 @@ def main():
             args.zoom = [float(v) for v in args.zoom.split(',')]
             if len(args.zoom) != 4 or min(args.zoom) < 0 or min(args.zoom[2:]) <= 0:
                 raise ToolError('--zoom needs x,y,w,h')
-        m = analyse(args.a, args.b, args.clock, log, args.skip_a, args.skip_b)
+        m = analyse(args.a, args.b, args.clock, log, args.skip_a, args.skip_b, args.source_fps)
         log('comparing the pictures')
         q = measure(m, log)
         m['have'] = (m['fa'] >= 0) & (m['fb'] >= 0)
@@ -825,7 +838,7 @@ def main():
         if m['level'] == 'poor':
             log('WARNING: the match is poor. Look at the video before you use the numbers.')
         if args.json:
-            keys = ('n', 'fps', 'geo', 'ref', 'silent', 'speed_a', 'speed_b', 'start_a', 'start_b', 'sim', 'level',
+            keys = ('n', 'fps', 'rate', 'geo', 'ref', 'silent', 'speed_a', 'speed_b', 'start_a', 'start_b', 'sim', 'level',
                     'sharp', 'windows', 'windows_off', 'motion', 'motion_lag', 'unique')
             j = {k: m[k] for k in keys}
             for k in 'ab':
@@ -839,10 +852,11 @@ def main():
                 json.dump(j, f, default=float)
         if args.no_video:
             return
-        t0 = int(args.start * 60)
-        t1 = m['n'] if args.dur is None else min(m['n'], t0 + int(round(args.dur * 60)))
+        rate = m['rate']
+        t0 = int(args.start * rate)
+        t1 = m['n'] if args.dur is None else min(m['n'], t0 + int(round(args.dur * rate)))
         if t0 >= t1:
-            raise ToolError('--start is behind the end of the common part (%.1f s)' % (m['n'] / 60))
+            raise ToolError('--start is behind the end of the common part (%.1f s)' % (m['n'] / rate))
         args.range = (t0, t1)
         if args.zoom:
             z = args.zoom

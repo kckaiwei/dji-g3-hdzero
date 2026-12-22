@@ -36,10 +36,16 @@ https://github.com/LAP87/OpenDJI
 
 Licensed under the MIT License.
 -------------------------------------------------------------------------------
+tinkerglass-mod-analog-n3-bz — Goggles N3 DSP reset through L1C (hook/n3_dsp_boot.h)
+Copyright (C) 2026 TamairNV
+https://github.com/zoladkow/tinkerglass-mod-analog-n3-bz
+
+Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+-------------------------------------------------------------------------------
 
 This is a modified version of tinkerglass-mod-open-ofdm by earlynerd
-(https://github.com/earlynerd/tinkerglass-mod-open-ofdm), changed in December 2026: see "Changes in this
-version" in README.md and the git history.
+(https://github.com/earlynerd/tinkerglass-mod-open-ofdm), changed in December 2026: see CHANGELOG.md and the git
+history.
 
 The E3T demodulator (the engine E3T), most of the code this version runs on, was written by yi5 (0x796935). Most of the
 work on the Sparrow2 radio itself, the DSP engine and the combining of the four antennas, was done by earlynerd.
@@ -53,7 +59,11 @@ files) and of the tracking, slip and level controls in hook/s2/s2_ofdm_demod.h.
 The 4-antenna firmware in ant4/ is copied from that project's branch phase-d/4ant-mrc-preflight, commit 8d7c166
 (full hash in ant4/COMMIT), AGPL-3.0-or-later, with the files marked so under MIT, and was changed in December 2026:
 ant4/README.md lists the files. The parts of view/s2_radio.* and view/load.c that drive it are from there too and were
-changed.
+changed. ant4/hook/l1c/rfic.c is from the same branch's later commit 7d250a6 (the radio tuned by channel).
+
+Other contributors: Spacebug (SpaceBug199) wrote the radio bring-up fix after a warm reset, Setup D (genlock trim,
+2:3 upscale, LO canceller) and the latency bench in tools/g2g_bench; j4sper wrote the switch from Analog in Select
+Aircraft (pull request #2).
 
 The sources in ant4u/ are copies from the same branch, commit 67d9f44 (full hash in ant4u/COMMIT),
 AGPL-3.0-or-later, with the files marked so under MIT; ant4u/hook/s2/s2_ofdm_demod.h was changed (ant4u/README.md).

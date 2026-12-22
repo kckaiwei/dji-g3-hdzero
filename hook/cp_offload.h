@@ -13,19 +13,27 @@
 #include <stdint.h>
 #endif
 
-#define CP_HOOK_LOAD_LOCAL   0x0006e500u
-#define CP_HOOK_LOAD_GLOBAL  0x7006e500u
 #define CP_HOOK_MAX          0x1b00u       /* 6,912 B */
 #define CP_IDLE_PATCH_LOCAL  0x00004118u
 #define CP_IDLE_PATCH_GLOB   0x70004118u
 #define CP_IDLE_ORIG_WORD    ((0xe7fdu << 16) | 0xbf30u) /* Thumb: wfi (0xbf30); b.n .-2 (0xe7fd) */
 #define CP_IDLE_BRANCH_WORD  0xb9f2f06au   /* b.w 0x6e500 */
 
+#if TG_CP_LAYOUT == 2
+/* Goggles N3: only the 56 KiB below the CP's .bss, as analog PR #33 (which runs on it): 0x611c0000..0x611effff is not
+ * known to be free there, and the CP froze within ~10 s with the slots in it (2026-12-20 runs) */
+#define CP_OUT_ADDR          0x611f0000u   /* 48 KiB: 2 x 24 KiB double-buffer slots */
+#define CP_OUT_SLOT0         0x611f0000u
+#define CP_OUT_SLOT1         0x611f6000u
+#define CP_OUT_SLOT_MAX      0x6000u
+#define CP_OUT_MAX           0xc000u
+#else
 #define CP_OUT_ADDR          0x611d0000u   /* 128 KiB shared output buffer (2 x 64 KiB double-buffer slots) */
 #define CP_OUT_SLOT0         0x611d0000u
 #define CP_OUT_SLOT1         0x611e0000u
 #define CP_OUT_SLOT_MAX      0x10000u
 #define CP_OUT_MAX           0x20000u
+#endif
 #define CP_CTRL_ADDR         0x611ff000u   /* 4 KiB Non-Cacheable control page */
 #define CP_CTRL_MAGIC        0x31485043u   /* "CPH1" */
 #define CP_READY_MAGIC       0x59445243u   /* "CRDY" */
@@ -39,6 +47,7 @@
 #define CP_OP_OFDM27_MRC4_IQ66 5u           /* 30.72 MS/s 4-ant SHARERAM -> tiled MRC4 -> 27.00 MS/s IQ66 */
 #define CP_OP_PAIR55         6u            /* 30.72 MS/s 4-ant SHARERAM -> two sums, 5 bits a part (cp_hook_pair.c only) */
 #define CP_OP_OFDM27_IQ66_S4  CP_OP_OFDM27_MRC4_IQ66
+#define CP_OP_MRC4_IQ44       6u            /* 30.72 MS/s 4-ant ring -> MRC4 -> 30.72 MS/s IQ44 (1 byte/sample), N3 */
 
 typedef struct {
     /* CP-owned status (0x00..0x3f) */

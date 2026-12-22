@@ -17,7 +17,9 @@
 #include <unistd.h>
 #include "radio.h"
 #include "tg_contract.h"
+#include "../gen/tg_open_ofdm_contract.h"
 #include "../hook/cp_offload.h"
+#include "s2_gate.h"
 
 #define START_RETRY_NO_CP (-2)
 
@@ -47,25 +49,23 @@ static const struct { const char *part, *file; } STAGE[] = {
     { "modem-sparrow-cp", SET "cp.img" },         { "modem-sparrow-ap", SET "ap.img" },
 };
 
-/* Goggles 3, fw 01.00.1600. The hook takes the place of one entry in the firmware's list of start
- * functions and calls the one it replaced. */
-#define HOOK_AT    0x51000u
-#define HOOK_MAX   0x6000u
-#define HOOK_MIN   1024u
-#define START_SLOT 0x898u
-#define START_WORD 0x0000a625u
-#define DOWNLOAD   0x61128000u                  /* where the boot loader puts what it is sent */
+/* The radio's loader values are per-platform in contract.json ("radio"). The hook takes the place of
+ * one entry in the firmware's list of start functions and calls the one it replaced. */
+#define HOOK_AT    TG_RADIO_HOOK_AT
+#define HOOK_MAX   TG_RADIO_HOOK_MAX
+#define HOOK_MIN   TG_RADIO_HOOK_MIN
+#define START_SLOT TG_RADIO_START_SLOT
+#define START_WORD TG_RADIO_START_WORD
+#define DOWNLOAD   TG_RADIO_DOWNLOAD                  /* where the boot loader puts what it is sent */
 /* The boot loader's jump table by partition: 0x57 "done", 0x06 "start the firmware" */
-#define LK_AFTER_AP 0x6110bcc9u
-static const uint32_t LK_AFTER_DATA[] = { 0x6110bcca, 0x6110bccb, 0x6110bccc, 0x6110bccd, 0x6110bcce, 0x6110bcd0, 0x6110bcd1 };
-/* The band table: the calibrated 5725-5875 MHz entry made to cover 5470-5970, all analog channels */
-static const struct { uint32_t addr, stock, ours; } BAND[] = {
-    { 0x71047078, 0x09ea08ec, 0x00000000 }, { 0x71047084, 0x0a8009eb, 0x0adf08ec },
-    { 0x71047088, 0x00575d3c, 0x00537730 }, { 0x71047090, 0x0ab30a81, 0x00000000 },
-    { 0x710493f4, 0x08ec0888, 0x00000888 }, { 0x710493f8, 0x0a8109eb, 0x000008ec },
-    { 0x71049408, 0x009600ff, 0x01f40000 }, { 0x7104940c, 0x02270032, 0x02270000 },
-};
-#define BANDS (sizeof BAND / sizeof *BAND)
+#define LK_AFTER_AP TG_RADIO_LK_AFTER_AP
+static const uint32_t LK_AFTER_DATA[] = TG_RADIO_LK_AFTER_DATA;
+/* The band table: the calibrated 5725-5875 MHz entry made to cover 5470-5970, all analog channels.
+ * A stock word of 0 is not verified on this platform and is not checked. */
+#define BANDS TG_RADIO_BAND_ADDR_COUNT
+static const uint32_t BAND_ADDR[BANDS] = TG_RADIO_BAND_ADDR;
+static const uint32_t BAND_STOCK[BANDS] = TG_RADIO_BAND_STOCK;
+static const uint32_t BAND_OURS[BANDS] = TG_RADIO_BAND_OURS;
 
 static const volatile int *g_stop;
 static int stopped(void) { return g_stop && *g_stop; }
@@ -205,7 +205,7 @@ static int console_read(int fd, char *out, size_t max, int ms) {
     size_t n = 0;
     while (now_us() < end) {
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        if (poll(&p, 1, 20) <= 0) {
+        if (poll(&p, 1, TG_LOAD_QUIET_MS) <= 0) {
             if (n >= 2 && !memcmp(out + n - 2, "] ", 2)) return 1;
             continue;
         }
@@ -287,6 +287,44 @@ static int reset(int ms) {
     return ok ? 0 : -1;
 }
 
+#if TG_FOUR_ENABLE
+/* All four receivers on (contract.json, "four"; by LAP87, from Raven). The branch into the new code comes last. */
+static int put_words(int tty, uint32_t at, const uint32_t *w, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (set_word(tty, at + (uint32_t)i * 4u, w[i]) < 0 || !word_is(tty, at + (uint32_t)i * 4u, w[i])) return fail("four antennas: 0x%x was not written", at + (uint32_t)i * 4u);
+    return 0;
+}
+
+static int zeros(int tty, uint32_t at, size_t n) {
+    for (size_t i = 0; i < n; i++) if (!word_is(tty, at + (uint32_t)i * 4u, 0u)) return 0;
+    return 1;
+}
+
+static int four_antennas(int tty) {
+    static const uint32_t at[] = TG_FOUR_AT, stock[] = TG_FOUR_STOCK, ours[] = TG_FOUR_OURS, sync[] = TG_FOUR_SYNC, trace[] = TG_FOUR_TRACE;
+    static const uint32_t entry[] = { TG_FOUR_ENTRY_OURS };
+    for (size_t i = 0; i < TG_FOUR_AT_COUNT; i++)
+        if (!word_is(tty, at[i], stock[i])) return fail("four antennas: 0x%x is not stock, leaving it alone", at[i]);
+    if (!word_is(tty, TG_FOUR_ENTRY_AT, TG_FOUR_ENTRY_STOCK) || !zeros(tty, TG_FOUR_SYNC_AT, TG_FOUR_SYNC_COUNT) || !zeros(tty, TG_FOUR_TRACE_AT, TG_FOUR_TRACE_COUNT))
+        return fail("four antennas: the place for the new code is not stock, leaving it alone");
+    if (put_words(tty, TG_FOUR_SYNC_AT, sync, TG_FOUR_SYNC_COUNT) < 0 || put_words(tty, TG_FOUR_TRACE_AT, trace, TG_FOUR_TRACE_COUNT) < 0) return -1;
+    for (size_t i = 0; i < TG_FOUR_AT_COUNT; i++) if (put_words(tty, at[i], &ours[i], 1) < 0) return -1;
+    if (put_words(tty, TG_FOUR_ENTRY_AT, entry, 1) < 0) return -1;
+    fprintf(stderr, "radio: all four receivers on\n");
+    return 0;
+}
+#endif
+
+/* The second core's idle loop: one word to patch on the Goggles 3, two on the N3, whose loop is not aligned to a word */
+static int idle_is(int tty, int ours) {
+    return word_is(tty, TG_CP_IDLE_AT, ours ? TG_CP_IDLE_OURS : TG_CP_IDLE_ORIG) &&
+           (!TG_CP_IDLE2_AT || word_is(tty, TG_CP_IDLE2_AT, ours ? TG_CP_IDLE2_OURS : TG_CP_IDLE2_ORIG));
+}
+static int idle_set(int tty, int ours) {
+    return set_word(tty, TG_CP_IDLE_AT, ours ? TG_CP_IDLE_OURS : TG_CP_IDLE_ORIG) < 0 ||
+           (TG_CP_IDLE2_AT && set_word(tty, TG_CP_IDLE2_AT, ours ? TG_CP_IDLE2_OURS : TG_CP_IDLE2_ORIG) < 0) ? -1 : 0;
+}
+
 static int start_with(const uint8_t *hook, size_t n, const uint8_t *cp, size_t cp_n) {
     char o[1024];
     int fd = usb_wait(0x2ca3, 0x0040, 8000);
@@ -308,7 +346,10 @@ static int start_with(const uint8_t *hook, size_t n, const uint8_t *cp, size_t c
     for (size_t i = 0; i < sizeof STAGE / sizeof *STAGE; i++) if (stopped() || fb_file(fd, STAGE[i].part, STAGE[i].file) < 0) goto out;
     uint32_t start = 0;
     int known = word_at(tty, START_SLOT, &start) == 0 && start == START_WORD;
-    for (size_t i = 0; known && i < BANDS; i++) known = word_is(tty, BAND[i].addr, BAND[i].stock);
+    for (size_t i = 0; known && i < BANDS; i++) known = word_is(tty, BAND_ADDR[i], BAND_STOCK[i]);
+#if TG_CAL_QUICK_DC_AT
+    known = known && word_is(tty, TG_CAL_QUICK_DC_AT, TG_CAL_QUICK_DC_STOCK);
+#endif
     if (!known) { fail("unknown firmware (0x%x = 0x%08x), leaving it alone", START_SLOT, start); goto out; }
     if (fb_send(fd, NULL, hook, n) < 0) goto out;
     if (console(tty, o, sizeof o, "mc 0x%x 0x%x 0x%x", DOWNLOAD, HOOK_AT, (unsigned)(n + 0xfff) & ~0xfffu) < 0) goto out;
@@ -318,10 +359,49 @@ static int start_with(const uint8_t *hook, size_t n, const uint8_t *cp, size_t c
         if (!word_is(tty, HOOK_AT + (uint32_t)i, w)) { fail("the hook did not arrive whole"); goto out; }
     }
     if (stopped()) goto out;
-    if (cp && cp_n >= 4) {
-        if (word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD)) {
+#if TG_FOUR_ENABLE
+    if (four_antennas(tty) < 0) goto out;
+#endif
+#if TG_SEIZE_ENABLE
+    {
+        static const uint32_t stub[] = TG_SEIZE_STUB_WORDS;
+        static const uint32_t stock[] = TG_SEIZE_HOOK_STOCK;
+        static const uint32_t ours[] = TG_SEIZE_HOOK_OURS;
+        int ok = 1;
+        for (size_t i = 0; i < TG_SEIZE_HOOK_STOCK_COUNT && ok; i++)
+            ok = word_is(tty, TG_SEIZE_HOOK_AT + (uint32_t)i * 4u, stock[i]);
+        if (!ok || !zeros(tty, TG_SEIZE_STUB_AT, TG_SEIZE_STUB_WORDS_COUNT)) {
+            fail("the N3 seize stub site is not stock, leaving it alone");
+            goto out;
+        }
+        if (set_word(tty, TG_SEIZE_FLAG, 0u) < 0) goto out;
+        for (size_t i = 0; i < TG_SEIZE_STUB_WORDS_COUNT; i++)
+            if (set_word(tty, TG_SEIZE_STUB_AT + (uint32_t)i * 4u, stub[i]) < 0) goto out;
+        for (size_t i = 0; i < TG_SEIZE_HOOK_OURS_COUNT; i++)
+            if (set_word(tty, TG_SEIZE_HOOK_AT + (uint32_t)i * 4u, ours[i]) < 0) goto out;
+        for (size_t i = 0; i < TG_SEIZE_STUB_WORDS_COUNT && ok; i++)
+            ok = word_is(tty, TG_SEIZE_STUB_AT + (uint32_t)i * 4u, stub[i]);
+        for (size_t i = 0; i < TG_SEIZE_HOOK_OURS_COUNT && ok; i++)
+            ok = word_is(tty, TG_SEIZE_HOOK_AT + (uint32_t)i * 4u, ours[i]);
+        if (!ok) { fail("the N3 seize stub did not hold"); goto out; }
+        fprintf(stderr, "radio: N3 seize gate stub installed (%zu B)\n", sizeof stub);
+    }
+#endif
+#if TG_TUNE_LAYOUT == 2
+    /* the search keeps the receiver on; its other word, the hold, is the hook's */
+    if (!word_is(tty, TG_TUNE_OPEN_AT, TG_TUNE_OPEN_STOCK) || !word_is(tty, TG_TUNE_HOLD_AT, TG_TUNE_HOLD_STOCK)) {
+        fail("the N3's search is not stock, leaving it alone");
+        goto out;
+    }
+    if (set_word(tty, TG_TUNE_OPEN_AT, TG_TUNE_OPEN_OURS) < 0 || !word_is(tty, TG_TUNE_OPEN_AT, TG_TUNE_OPEN_OURS)) {
+        fail("the N3's search did not take its word");
+        goto out;
+    }
+#endif
+    if (TG_CAPS_CP && cp && cp_n >= 4) {
+        if (idle_is(tty, 0)) {
             if (fb_send(fd, NULL, cp, cp_n) < 0 ||
-                console(tty, o, sizeof o, "mc 0x%x 0x%x 0x%x", DOWNLOAD, CP_HOOK_LOAD_GLOBAL, (unsigned)(cp_n + 0xfff) & ~0xfffu) < 0) {
+                console(tty, o, sizeof o, "mc 0x%x 0x%x 0x%x", DOWNLOAD, TG_CP_HOOK_LOAD_GLOBAL, (unsigned)(cp_n + 0xfff) & ~0xfffu) < 0) {
                 if (!stopped()) {
                     fprintf(stderr, "radio: CP offload transfer/copy failed, retrying AP-only\n");
                     r = START_RETRY_NO_CP;
@@ -334,20 +414,18 @@ static int start_with(const uint8_t *hook, size_t n, const uint8_t *cp, size_t c
             for (size_t i = 0; i + 4 <= cp_n && !stopped() && cp_ok; i += step) {
                 uint32_t w;
                 memcpy(&w, cp + i, 4);
-                cp_ok = word_is(tty, CP_HOOK_LOAD_GLOBAL + (uint32_t)i, w);
+                cp_ok = word_is(tty, TG_CP_HOOK_LOAD_GLOBAL + (uint32_t)i, w);
             }
             if (stopped()) goto out;
             if (!cp_ok) {
                 fprintf(stderr, "radio: CP offload hook skipped (verify failed), continuing AP-only\n");
-            } else if (set_word(tty, CP_CTRL_ADDR, 0u) < 0) {
+            } else if (set_word(tty, TG_CP_CTRL_ADDR, 0u) < 0) {
                 fprintf(stderr, "radio: CP control block init failed, retrying AP-only\n");
                 r = START_RETRY_NO_CP;
                 goto out;
-            } else if (set_word(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_BRANCH_WORD) == 0 &&
-                       word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_BRANCH_WORD)) {
+            } else if (idle_set(tty, 1) == 0 && idle_is(tty, 1)) {
                 fprintf(stderr, "radio: CP offload hook loaded (%zu B)\n", cp_n);
-            } else if (set_word(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD) == 0 &&
-                       word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD)) {
+            } else if (idle_set(tty, 0) == 0 && idle_is(tty, 0)) {
                 fprintf(stderr, "radio: CP idle patch failed, rolled back to AP-only\n");
             } else {
                 fprintf(stderr, "radio: CP idle patch rollback unconfirmed, retrying AP-only\n");
@@ -358,7 +436,10 @@ static int start_with(const uint8_t *hook, size_t n, const uint8_t *cp, size_t c
             fprintf(stderr, "radio: CP idle signature mismatch, continuing AP-only\n");
         }
     }
-    for (size_t i = 0; i < BANDS; i++) if (set_word(tty, BAND[i].addr, BAND[i].ours) < 0) goto out;
+    for (size_t i = 0; i < BANDS; i++) if (set_word(tty, BAND_ADDR[i], BAND_OURS[i]) < 0) goto out;
+#if TG_CAL_QUICK_DC_AT
+    if (set_word(tty, TG_CAL_QUICK_DC_AT, TG_CAL_QUICK_DC_OURS) < 0 || !word_is(tty, TG_CAL_QUICK_DC_AT, TG_CAL_QUICK_DC_OURS)) { fail("the quick DC correction stays on"); goto out; }
+#endif
     if (set_word(tty, START_SLOT, HOOK_AT | 1) < 0 || !word_is(tty, START_SLOT, HOOK_AT | 1)) goto out;
     for (size_t i = 0; i < sizeof LK_AFTER_DATA / sizeof *LK_AFTER_DATA; i++)
         if (console(tty, o, sizeof o, "mb 0x%x 0x06", LK_AFTER_DATA[i]) < 0) goto out;
@@ -440,7 +521,7 @@ static const struct { const char *part, *file; } STAGE_S2[] = {
 #define BAND_S2_BASE_AT 0x71047088u
 static int g_s2_lo_khz = S2_LO_KHZ_DEFAULT;
 int radio_set_s2_lo_khz(int khz) {
-    if (khz < 0 || khz > 500) return -1;
+    if (khz < -500 || khz > 500) return -1;
     g_s2_lo_khz = khz;
     return 0;
 }
@@ -517,7 +598,7 @@ static int start_s2(const uint8_t *ap, size_t ap_n, const uint8_t *cp, size_t cp
             const uint32_t v = (BAND_S2[i].addr == BAND_S2_BASE_AT) ? (5470000u + (uint32_t)g_s2_lo_khz) : BAND_S2[i].val;
             if (set_word(tty, BAND_S2[i].addr, v) < 0) goto out;
         }
-        fprintf(stderr, "radio: expanded L1C Band 4 (LO +%d kHz above channel)\n", g_s2_lo_khz);
+        fprintf(stderr, "radio: expanded L1C Band 4 (LO %+d kHz from the channel)\n", g_s2_lo_khz);
     } else {
         fprintf(stderr, "radio: L1C Band 4 signature not matched, keeping stock table\n");
     }
@@ -544,10 +625,16 @@ out:
     return r;
 }
 
+/* Largest images taken. The AP runs from ITCM 0x400..0x57000, the CP from 0..0x6e000 (ap_ofdm.ld, cp_ofdm.ld); the 4-antenna
+ * images of e607670 with our settings are up to 168 KiB and 70 KiB. */
+#define AP_IMAGE_MOST 196608u
+#define CP_IMAGE_MOST 98304u
+
 int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *stop) {
+    if (!OPENOFDM_G3_S2_ENGINE_SUPPORTED) return fail("the on-chip engine is not available on these goggles");
     size_t ap_n = 0, cp_n = 0;
-    uint8_t *ap = slurp(ap_path, 163840u, &ap_n);
-    uint8_t *cp = ap ? slurp(cp_path, 65536u, &cp_n) : NULL;
+    uint8_t *ap = slurp(ap_path, AP_IMAGE_MOST, &ap_n);
+    uint8_t *cp = ap ? slurp(cp_path, CP_IMAGE_MOST, &cp_n) : NULL;
     if (!ap || !cp) { free(ap); free(cp); return -1; }
     ap_n = (ap_n + 3u) & ~(size_t)3u;
     cp_n = (cp_n + 3u) & ~(size_t)3u;
@@ -662,14 +749,14 @@ out:
     return r;
 }
 
-int radio_load_s2_lite_cp(const char *ap_path, const char *l1c_path, const char *cp_path,
-                          const volatile int *stop) {
+static int load_s2_lite(const char *ap_path, const char *l1c_path, const char *cp_path,
+                        const volatile int *stop) {
     size_t ap_n = 0, l1c_n = 0, cp_n = 0;
-    uint8_t *ap = slurp(ap_path, 163840u, &ap_n);
+    uint8_t *ap = slurp(ap_path, AP_IMAGE_MOST, &ap_n);
     uint8_t *l1c = ap ? slurp(l1c_path, 65536u, &l1c_n) : NULL;
     uint8_t *cp = NULL;
     if (ap && l1c && cp_path && cp_path[0]) {
-        cp = slurp(cp_path, 65536u, &cp_n);
+        cp = slurp(cp_path, CP_IMAGE_MOST, &cp_n);
         if (!cp) { free(ap); free(l1c); return -1; }       /* without it there is no 4-antenna combining */
     }
     if (!ap || !l1c) { free(ap); free(l1c); free(cp); return -1; }
@@ -697,6 +784,18 @@ int radio_load_s2_lite_cp(const char *ap_path, const char *l1c_path, const char 
     fprintf(stderr, "radio: standalone Sparrow2 L1C AMT Lite USB 3.0 (1209:5332) ready\n");
     return 0;
 }
+
+int radio_load_s2_lite_cp(const char *ap_path, const char *l1c_path, const char *cp_path,
+                          const volatile int *stop) {
+    if (!OPENOFDM_G3_S2_ENGINE_SUPPORTED) return fail("the on-chip engine is not available on these goggles");
+    return load_s2_lite(ap_path, l1c_path, cp_path, stop);
+}
+
+#if TG_TUNE_LAYOUT == 2
+int radio_load_s2_n3(const char *ap_path, const char *l1c_path, const char *cp_path, const volatile int *stop) {
+    return load_s2_lite(ap_path, l1c_path, cp_path, stop);
+}
+#endif
 
 int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile int *stop) {
     return radio_load_s2_lite_cp(ap_path, l1c_path, NULL, stop);

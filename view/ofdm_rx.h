@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Three receivers in one viewer, to compare them in flight: chosen in the settings (Receiver), changed with a new tune.
+/* Three receiver front ends in one viewer, chosen in settings (Receiver), changed with a new tune.
  * Each is its own build of ofdm_frontend.c with its own channel estimation, so none costs the others any time; what
  * they share (resampler, FFT, data link, blocks) is the same code in all three. The gain control goes with them (view.c):
- *   Flown  as flown on 2026-12-19: the old gain control and lock rule, no sequences, the old channel estimation
+ *   Flown  the old lock rule and channel estimation; the Flown gain policy is used on wide-capability builds only
  *   v3     the new gain control (agc.h), lock by the pilots, headers told by their sequences
  *   v4     and the channel fitted over 8 comb carriers, a lock held through a fade, a faster search */
 #ifndef OFDM_RX_H
@@ -34,6 +34,7 @@ typedef struct {
     void (*antenna_changed)(ofdm_frontend_t *fe);
     void (*status)(const ofdm_frontend_t *fe, ofdm_status_t *out);
     const ofdm_osd_t *(*osd)(const ofdm_frontend_t *fe);
+    int (*diag)(ofdm_frontend_t *fe, char *out, size_t cap);   /* why frames were given up (each receiver its own) */
 } ofdm_rx_t;
 
 extern const ofdm_rx_t OFDM_RX[OFDM_RX_N];

@@ -71,10 +71,14 @@ int main(void)
     snprintf(panel, sizeof panel, "%s/" PANEL_FILE, g_run);
     word_write(panel, PANEL_SOON);
     press(); ofdm_record_step(1, -1, 0); CHECK(wished() && g_dji == IDLE && word_read(g_recorder) == REC_CELLS);
+    CHECK(ofdm_record_cells_secs() == 0);                           /* DJI's REC counter gets its time (stock_ui.c) */
+    g_cells_t0 -= 65500; ofdm_record_step(1, -1, 0); CHECK(ofdm_record_cells_secs() == 65);
     press(); CHECK(!wished());
+    ofdm_record_step(1, -1, 0); CHECK(ofdm_record_cells_secs() == -1 && g_cells_t0 == 0);
     strcpy(g_set, "Both");
     press(); ofdm_record_step(1, -1, 0); CHECK(!wished() && g_dji == IDLE && word_read(g_recorder) == REC_WAITS);
     word_write(panel, PANEL_SLOW); ofdm_record_step(1, -1, 0); CHECK(wished() && g_dji == RECORDING && word_read(g_recorder) == REC_RUNS);
+    CHECK(ofdm_record_cells_secs() == -1);                          /* both: DJI's recorder counts */
     word_write(panel, PANEL_PAUSE); ofdm_record_step(1, -1, 0); CHECK(!wished() && g_dji == IDLE && ofdm_record_runs());
     word_write(panel, PANEL_FREE); ofdm_record_step(1, -1, 0); CHECK(wished() && g_dji == RECORDING);
     press(); ofdm_record_step(1, -1, 0); CHECK(!wished() && g_dji == IDLE && word_read(g_recorder) == REC_OFF);

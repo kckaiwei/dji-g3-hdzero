@@ -23,6 +23,7 @@ int main(void)
     agc_reset(&a, t); ep++;
     g = feed(0, 70, 800);                                           /* 20 dB low: one step */
     assert(g >= 15 && g <= 18);
+    assert(agc_limit_gain_step(0, g) == 3);                          /* shared-path gain-up is capped while locked or unlocked */
     agc_reset(&a, t);
     assert(feed(30, 10, 5000) == 35 && feed(-38, 2032, 2000) == -40);
     agc_reset(&a, t); ep++;

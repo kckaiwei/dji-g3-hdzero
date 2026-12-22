@@ -31,6 +31,11 @@ OC_TUNE int OC_COLOURS = 6;         /* so many of a row's units are looked at ev
  * of 21.12.: of the broken blocks of pictures with doubts 26 % were marked, 24 % more lay in a marked row). 0: off. */
 OC_TUNE int OC_ROW_SHARE = 8;
 OC_TUNE int OC_ROW_AGE = 6;            /* (2: 0,89 % broken, 2,0 % still while it moves; 6: 0,78 %, 1,9 %) */
+/* With odd_rows: a row's luma blocks coded as no encoder does (ofdm_row_odd) say how badly its symbols came, also where the
+ * receiver's marks do not tell (a recording without marks) or tell the same for every symbol (at range every symbol is
+ * doubted alike). From OC_ODD_AT[l - 1] such blocks in the row on, every block of the row has at least level l. Noise
+ * alone makes some 24 of a 720p60 row's 120 odd; a good signal 0, rarely 1. 0: that level is never given so. */
+OC_TUNE int OC_ODD_AT[7] = { 0, 0, 2, 3, 0, 0, 0 };   /* (higher levels too: worse, see CHANGELOG 0.2.3) */
 #define OC_EDGES      ((2u * (OFDM_MAX_W / 16) + 1u) * 16u)         /* bytes of a row's edges (edge_t) */
 #define OC_STRIDE     ((OFDM_MAX_W + 63) & ~63)    /* picstream.h's BAND_STRIDE: with a constant the goggles' A55 has no addresses to work out */
 #define OC_GAP_US     45000u        /* longer since the picture before began: it is too old */
@@ -42,17 +47,32 @@ static int harm_level(float h) {
     while (l < 7 && h > OC_HARM[l]) l++;
     return l;
 }
+/* OFDM_CONCEAL_CELLS: the harm of the cells in doubt, as ofdm_blocks.h ofdm_luma_damage reckons it, times OC_CELL_X / 8 */
+OC_TUNE int OC_CELL_X = 8;
+OC_TUNE int OC_CELL_SIGN = 0;     /* 1: a cell in doubt may have a wrong sign too (most are near a level line) */
+/* the highest grade (OFDM_SYMBOL_*) of n cells. A block lies in one symbol, or in two that follow each other, so its first
+ * and last cell would tell; but a single cell may have a higher one too (bad_carriers.h) */
+static int top_grade(const uint8_t *b, int n) {
+    uint8_t o = 0;
+    for (int i = 0; i < n; i++) o = b[i] > o ? b[i] : o;
+    return o >> OFDM_SYMBOL_SHIFT;
+}
 static int luma_level(const ofdm_conceal_t *c, const uint8_t *b, int lc) {
-    if (c->kind == OFDM_CONCEAL_SYMBOLS) {          /* a block lies in one symbol, or in two that follow each other */
-        const int p = b[0] >> OFDM_SYMBOL_SHIFT, q = b[lc - 1] >> OFDM_SYMBOL_SHIFT;
-        return p > q ? p : q;
+    if (c->kind == OFDM_CONCEAL_SYMBOLS || c->kind == OFDM_CONCEAL_CELLS) {
+        const int s = top_grade(b, lc);
+        if (c->kind == OFDM_CONCEAL_SYMBOLS) return s;
+        const int h = harm_level(ofdm_luma_damage(b, lc, OC_CELL_SIGN) * (float)OC_CELL_X * 0.125f);
+        return s > h ? s : h;
     }
     return harm_level(ofdm_luma_harm(b, c->kind == OFDM_CONCEAL_GRADED));
 }
 static int colour_level(const ofdm_conceal_t *c, const uint8_t *b, int cc) {
-    if (c->kind == OFDM_CONCEAL_SYMBOLS) {
-        const int p = b[0] >> OFDM_SYMBOL_SHIFT, q = b[2 * cc - 1] >> OFDM_SYMBOL_SHIFT;
-        return p > q ? p : q;
+    if (c->kind == OFDM_CONCEAL_SYMBOLS || c->kind == OFDM_CONCEAL_CELLS) {
+        const int s = top_grade(b, 2 * cc);
+        if (c->kind == OFDM_CONCEAL_SYMBOLS) return s;
+        const float x = ofdm_chroma_damage(b, cc, OC_CELL_SIGN), y = ofdm_chroma_damage(b + cc, cc, OC_CELL_SIGN);
+        const int h = harm_level((x > y ? x : y) * (float)OC_CELL_X * 0.125f);
+        return s > h ? s : h;
     }
     const int g = c->kind == OFDM_CONCEAL_GRADED;
     const float p = ofdm_chroma_harm(b, g), q = ofdm_chroma_harm(b + cc, g);
@@ -61,9 +81,13 @@ static int colour_level(const ofdm_conceal_t *c, const uint8_t *b, int cc) {
 /* the highest level a block of the row may have */
 static int row_level(const uint8_t *cells, size_t n, int kind) {
     uint8_t o = 0;
-    if (kind == OFDM_CONCEAL_SYMBOLS) {                     /* the same for all of a symbol, and each has some 800 cells */
-        for (size_t i = 0; i < n; i += 400) if (cells[i] > o) o = cells[i];
-        return (cells[n - 1] > o ? cells[n - 1] : o) >> OFDM_SYMBOL_SHIFT;
+    /* the grade is the same for all of a symbol, but single cells may have a higher one (bad_carriers.h): all are looked at */
+    if (kind == OFDM_CONCEAL_SYMBOLS) return top_grade(cells, (int)n);
+    if (kind == OFDM_CONCEAL_CELLS) {                       /* (a cell's doubt can be anywhere: then all levels are possible) */
+        uint8_t any = 0;
+        for (size_t i = 0; i < n; i++) { any |= cells[i]; o = cells[i] > o ? cells[i] : o; }
+        if (any & OFDM_DOUBT_CELL) return 7;
+        return o >> OFDM_SYMBOL_SHIFT;
     }
 #if defined(__aarch64__)
     uint8x16_t v = vdupq_n_u8(0);
@@ -262,6 +286,7 @@ typedef struct {
     const uint8_t *cells;
     int got, old, units, stride, spare;                     /* got: units that came; old: the picture before is there */
     int level;                                              /* no block has a higher one */
+    int floor;                                              /* every block has at least this one (odd_rows) */
     const uint8_t *top, *top_uv, *top_came;                 /* the lowest lines of the row above, NULL: not there; the luma's as it came */
     uint8_t *was;
     edge_t *edge;                                           /* this row's, as it is now */
@@ -272,7 +297,7 @@ typedef struct {
 static unsigned hide_luma(row_t *w, uint8_t *y) {
     ofdm_conceal_t *const c = w->c;
     const ofdm_mode_t *const m = c->mode;
-    const int n = 2 * w->units, stride = w->stride, lc = m->unit.luma, noise = c->kind == OFDM_CONCEAL_SYMBOLS;
+    const int n = 2 * w->units, stride = w->stride, lc = m->unit.luma, noise = c->kind == OFDM_CONCEAL_SYMBOLS || c->kind == OFDM_CONCEAL_CELLS;
     const size_t uc = (size_t)ofdm_unit_cells(m->unit);
     uint16_t side[2 * (OFDM_MAX_W / 16) + 8], over[2 * (OFDM_MAX_W / 16) + 8];
     uint64_t bits[3];
@@ -291,6 +316,7 @@ static unsigned hide_luma(row_t *w, uint8_t *y) {
         int now = misfit(top ? over[i] : -1, i ? side[i] : -1, more ? side[i + 1] : -1);
         if (now <= least) continue;                         /* (a neighbour was replaced since) */
         int lv = i >> 1 < w->got ? luma_level(c, cell, lc) : 7;
+        if (lv < w->floor) lv = w->floor;
         if (!lv) {                                          /* what the receiver was sure of: only if it cannot be */
             if (now <= OC_LIMIT[OC_ODD] || !ofdm_luma_odd(m, cell)) continue;
             lv = OC_ODD;
@@ -357,7 +383,8 @@ static unsigned hide_colour(row_t *w, uint8_t *uv) {
         uint8_t *const p = uv + 16 * u;
         const uint8_t *const top = w->top_uv ? w->top_uv + 16 * u : NULL;
         const int now = misfit(top ? over[u] : -1, u ? side[u] : -1, u + 1 < n ? side[u + 1] : -1);
-        const int lv = u < w->got ? colour_level(c, w->cells + (size_t)u * uc + 2 * c->mode->unit.luma, cc) : 7;
+        int lv = u < w->got ? colour_level(c, w->cells + (size_t)u * uc + 2 * c->mode->unit.luma, cc) : 7;
+        if (lv < w->floor) lv = w->floor;
         if (!lv || now <= OC_COLOUR[lv]) continue;
         w->spare--;
         uint8_t flat[2];
@@ -411,6 +438,12 @@ void ofdm_conceal_row(ofdm_conceal_t *c, const uint8_t *cells, size_t n_cells, i
     w.edge = (edge_t *)(void *)(c->edges + ((size_t)(c->pic & 1u) * OFDM_MAX_ROWS + (size_t)row) * OC_EDGES);
     w.edge_was = (const edge_t *)(const void *)(c->edges + ((size_t)(~c->pic & 1u) * OFDM_MAX_ROWS + (size_t)row) * OC_EDGES);
     w.level = got < units ? 7 : row_level(cells, got * uc, c->kind);
+    if (c->odd_rows && w.level < 7) {
+        const unsigned odd = ofdm_row_odd(m, cells, got * uc);
+        for (int l = 7; l > 0; l--)
+            if (OC_ODD_AT[l - 1] > 0 && odd >= (unsigned)OC_ODD_AT[l - 1]) { w.floor = l; break; }
+        if (w.floor > w.level) w.level = w.floor;
+    }
     uint8_t *const uv_was = c->was_uv + 4u * OFDM_MAX_W * (size_t)row;
     const int whole = c->whole_rows && OC_ROW_SHARE > 0 && w.level && w.old && c->row_age[row] < OC_ROW_AGE &&
                       (got < units || row_doubted(cells, got * uc, c->kind, OC_ROW_SHARE));

@@ -11,6 +11,7 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { if (fails++ < 20) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } } while (0)
 static double u(void) { return drand48(); }
+static double cam_us = 16666.79;        /* the camera's pictures: 60 a second, or 90 (540p90) */
 
 typedef struct { int swaps; double at, lo, sum, hi; int n, steady; double own; } seen_t;
 /* own: what we gave the panel (0: its 100 Hz); is: what it does, from second `change` on `then`; lossy: part of the pictures
@@ -22,8 +23,8 @@ static seen_t run(double own, double given, double is, double change, double the
     while (cam < 31e6) {
         const double t = (cam - 1e6) * 1e-6;
         const int page = status && t > 10 && t < 20;
-        cam += page ? 250000 : 16666.79;
-        if (tick) cam += 35000;
+        cam += page ? 250000 : cam_us;
+        if (tick) cam += cam_us > 12000 ? 35000 : 3 * cam_us;
         const double push = cam + (u() + u() - 1) * 1300;
         if (u() < lossy) continue;
         while (vs < push + 1200) { if (vs > 1e6 + change * 1e6) per = then; vs += per; }
@@ -63,6 +64,37 @@ static void beams(void) {
         for (int k = 0; k < 7; k++) { a[k] = x + k * N + u() * 1500; b[k] = x + k * T + u() * 1500; }
         CHECK(!beam_took(a, 7, T, N), "did not take it"); CHECK(beam_took(b, 7, T, N), "took it"); CHECK(beam_took(b, 7, T, T), "cannot be told");
     }
+}
+
+/* The same with 540p90 and the panel at 90 Hz (dev.conf panel_90): only 1.1 ms a refresh from its 100 Hz */
+static void beams90(void) {
+    const double T = 11111.16, N = 9991.92;
+    cam_us = 11111.12;
+    int slow = 0;
+    for (int i = 0; i < 300; i++) {
+        seen_t r = run(T, 0, T, 99, 0, i % 3 * 0.03, i & 1, 0);
+        CHECK(!r.swaps && r.own > 0, "90 Hz as set: %d changes", r.swaps);
+        r = run(0, T, N, 99, 0, i % 3 * 0.03, i & 1, 0);
+        CHECK(!r.swaps && r.own == 0, "100 Hz after 90: %d changes", r.swaps);
+        r = run(T, 0, N, 99, 0, i % 3 * 0.03, 0, 0);
+        CHECK(r.swaps == 1 && r.own == 0 && r.at < 6, "kept 100 Hz, not 90: %d changes, %.1f s", r.swaps, r.at);
+        slow += r.at >= 4;
+        r = run(T, 0, T, 12, N, 0.01, 0, 0);
+        CHECK(r.swaps == 1 && r.own == 0 && r.at > 12 && r.at < 18, "90, back to 100 Hz by itself: %d changes, %.1f s", r.swaps, r.at);
+        r = run(0, T, T, 99, 0, 0.01, 0, 0);
+        CHECK(r.swaps == 1 && r.own > 0 && r.at < 6, "kept 90 Hz: %d changes, %.1f s", r.swaps, r.at);
+        r = run(T, 0, N, 99, 0, 0, 0, 1); CHECK(r.swaps == 1 && r.own == 0, "ticks, kept 100 Hz, not 90: %d", r.swaps);
+        r = run(T, 0, T, 99, 0, 0, 0, 1); CHECK(!r.swaps, "ticks, 90 Hz: %d", r.swaps);
+    }
+    seen_t r = run(T, 0, N, 99, 0, 0, 0, 0);
+    printf("90 Hz given, kept 100 Hz: known after %.1f s (after 4 s or more: %d of 300)\n", r.at, slow);
+    /* syncs in a row, as panel_set() takes them: a few hundred us off each */
+    for (int i = 0; i < 2000; i++) {
+        double a[7], b[7], x = u() * 1e4;
+        for (int k = 0; k < 7; k++) { a[k] = x + k * N + u() * 400; b[k] = x + k * T + u() * 400; }
+        CHECK(!beam_took(a, 7, T, N), "90: did not take it"); CHECK(beam_took(b, 7, T, N), "90: took it");
+    }
+    cam_us = 16666.79;
 }
 
 /* ---- viewer and UI ---- */
@@ -155,7 +187,7 @@ static void memory(void) {
 }
 
 int main(void) {
-    beams(); games(); memory();
+    beams(); beams90(); games(); memory();
     printf(fails ? "FAIL %d\n" : "ok\n", fails);
     return fails != 0;
 }

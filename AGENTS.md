@@ -4,14 +4,14 @@ For AI agents that help someone install, use, debug or change OpenOFDM. People s
 
 ## What this is
 
-- A [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod (`mod.json`, id `open_ofdm`) for **DJI Goggles 3, firmware `01.00.1600` only** (platform `zv902`).
+- A [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod (`mod.json`, id `open_ofdm`) for **DJI Goggles 3, firmware `01.00.1600`** (platform `zv902`) and, as early bench work, **DJI Goggles N3, firmware `01.00.0900`** (platform `zv300`, [docs/BUILD-N3.md](docs/BUILD-N3.md)). No other firmware.
 - It receives HDZero-compatible 5.8 GHz OFDM video with the goggles' own radio. Receive only: it never transmits.
-- Targets **tinkerglass `v0.4.0`** (the tag, not `main`). Maturity `alpha`: builds need `--experimental`.
+- Targets **tinkerglass `v0.4.0`** (the tag, not `main`); the N3 needs commit `79b643f`. Maturity `alpha`: builds need `--experimental`.
 
 ## Safety rules (always)
 
 1. **Never flash firmware** of any kind: not the goggles, not the radio chip's flash. Everything here loads into RAM; a restart of the goggles undoes it.
-2. Use tinkerglass **`v0.4.0`** only. Do not tell people to update or downgrade the goggles' firmware for this mod.
+2. Use tinkerglass **`v0.4.0`** only (N3: commit `79b643f`). Do not tell people to update or downgrade the goggles' firmware for this mod.
 3. Never write `/system` or `/vendor` by hand on the goggles. Only `./tg` and the tinkerglass web app install.
 4. Prefer a try in RAM (`./tg dev push … --experimental`) before `./tg install`.
 5. Never publish a goggles' or a computer's serial number, adb keys, or a user's log without them reading it first. Redact serials in what you post.
@@ -35,6 +35,8 @@ pnpm install && ./tg doctor
 - tinkerglass 0.4.0 cannot install a lone `tinkerglass-mod.zip`. A ready-made download is a full tinkerglass 0.4.0 bundle with OpenOFDM (`node serve.mjs`, browser at `localhost:5199/app/`, Developer mode on to see alpha mods).
 - Needs Node 24+, pnpm, adb, Android NDK r25+ (`ANDROID_NDK_HOME`). Windows: WinUSB on *BULK Interface (Interface 4)* via Zadig.
 
+For the N3 follow [docs/BUILD-N3.md](docs/BUILD-N3.md) instead.
+
 ## Repository map
 
 | Path | What |
@@ -50,7 +52,7 @@ pnpm install && ./tg doctor
 | `assets/` | built images and the icon that the mod installs. Every `.bin` has its sources in `hook/`, `dsp/`, `ant4/` or `ant4u/` |
 | `tools/` | computer tools: `dvrfix.py`, `flight_report.py`, `latency.py`, `cells.c`, `pack.sh` (release zip); tests in `tools/test/` |
 | `test/` | host tests: `*_test.c`, `*.test.ts`, `test_ofdm_e2e.cpp`, Python replay |
-| `docs/` | `SETTINGS.md`, `TECHNICAL.md`, `MEASUREMENTS.md`, `TESTING.md`, `INSTALL.md`, `TINKERGLASS.md` |
+| `docs/` | `SETTINGS.md`, `TECHNICAL.md`, `MEASUREMENTS.md`, `TESTING.md`, `INSTALL.md`, `TINKERGLASS.md`; N3: `BUILD-N3.md`, `N3-*.md` |
 
 ## Build and test (Mac or Linux, no goggles)
 

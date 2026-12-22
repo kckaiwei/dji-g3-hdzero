@@ -1,9 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* The gain control as flown on 2026-12-19, for the receiver "Flown" (ofdm_rx.h): one frame's peak each 1.5 s with a
- * lock and each 150 ms without, or 100 ms after the last look when it clips. agc.h says what is wrong with it. */
+ * lock and each 150 ms without, or 100 ms after the last look when it clips. agc.h says what is wrong with it. Used on the
+ * Goggles 3 only (agc_flown_path: builds with caps.wide); the N3 takes agc.h's, so these are the flown numbers, unchanged. */
 #ifndef OFDM_AGC_FLOWN_H
 #define OFDM_AGC_FLOWN_H
 #include <stdint.h>
+
+static inline int agc_flown_path(int is_flown, int caps_wide) {
+    return is_flown && caps_wide;
+}
 
 /* Is the frontend's state wanted now? (it costs a look, so not every frame) */
 static inline int agc_flown_asks(uint32_t peak, uint64_t since) {

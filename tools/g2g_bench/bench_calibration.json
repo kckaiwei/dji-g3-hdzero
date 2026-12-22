@@ -1,0 +1,55 @@
+{
+  "calibrated_at": "2026-12-20T21:26:46",
+  "camera_device": "",
+  "focus_diopters": 2.85,
+  "focus_sweep_peak_range_diopters": [
+    2.65,
+    2.95
+  ],
+  "exposure_us": 1500,
+  "iso": 250,
+  "awb_mode": "DAYLIGHT_LOCKED",
+  "esp_pattern": "w",
+  "esp_brightness": "5",
+  "analyzer": "per_led_g2g.py",
+  "goggles_oled_brightness": {
+    "script": "/system/bin/seeya_bright_v2.sh",
+    "bench_value": 693,
+    "max_value": 700,
+    "original_left": 199,
+    "original_right": 175
+  },
+  "verified_rois_1080p": {
+    "eye_l": [
+      150,
+      615,
+      325,
+      785
+    ],
+    "eye_r": [
+      360,
+      532,
+      479,
+      660
+    ],
+    "ref": [
+      1098,
+      662,
+      1216,
+      772
+    ],
+    "comp_oled": [
+      1721,
+      438,
+      1920,
+      631
+    ],
+    "bg": [
+      150,
+      150,
+      380,
+      320
+    ]
+  },
+  "notes": "2026-12-20 01.00.1600 60Hz genlock calibration: 2.85D focus peak, symmetric OLED matrix ROI [245,720,405,865], REF [1179,604,1344,736]."
+}

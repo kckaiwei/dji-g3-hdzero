@@ -87,6 +87,7 @@ static void begin(int sh)
 }
 
 /* s2_ofdm_refine_prep against the two functions it stands for */
+static double ax_sum, ax_n;
 static void same(void)
 {
     for (int f = 0; f < 4; f++) {
@@ -103,7 +104,12 @@ static void same(void)
         const uint32_t x[3] = { p.rot_hi_u32, p.rot_lo_u32, p.drot_32_u32 }, y[3] = { q.rot_hi_u32, q.rot_lo_u32, q.drot_32_u32 };
         for (int i = 0; i < 3; i++) assert(abs((int16_t)x[i] - (int16_t)y[i]) <= 1 && abs(((int32_t)x[i] >> 16) - ((int32_t)y[i] >> 16)) <= 1);
         assert(a.magic == b.magic && a.ph == b.ph && a.flags == b.flags && a.sym_idx == b.sym_idx);
-        assert(abs((int)a.inner_q15 - (int)b.inner_q15) <= 2 * 32768 / 40 && abs((int)a.evm_q15 - (int)b.evm_q15) < 100 + a.evm_q15 / 8);
+        /* inner_q15: the share on the axes as -32767..32767 since 67d9f44, a point is 2 * 32767 / 40. Half of the 16-QAM points lie
+         * 4 degrees from the test's line (18.4 of 22.5), so the small differences of the turn move some across: 8 points
+         * apart at most, and 1.5 on average (main) */
+        const int ax = abs((int)(int16_t)a.inner_q15 - (int)(int16_t)b.inner_q15);
+        ax_sum += ax; ax_n++;
+        assert(ax <= 8 * 2 * 32767 / 40 + 1 && (a.flags & S2_OFDM_SYM_FLAG_AXES) && (b.flags & S2_OFDM_SYM_FLAG_AXES) && abs((int)a.evm_q15 - (int)b.evm_q15) < 100 + a.evm_q15 / 8);
         assert(fabsf(a.band_pwr - b.band_pwr) < 0.03f * a.band_pwr);
         for (int i = 0; i < 6; i++) assert(abs(a.dl_iq[i] - b.dl_iq[i]) < 150);
         assert(fabsf(e.pow_avg - d.pow_avg) < 0.03f * e.pow_avg && e.level_n == d.level_n && e.need_lock_flag == d.need_lock_flag);
@@ -185,6 +191,8 @@ int main(void)
         }
     }
     assert(r.found == r.found && r.noise == r.noise);
+    printf("axes apart: %.2f points on average\n", ax_sum / ax_n / (2.0 * 32767.0 / 40.0));
+    assert(ax_sum / ax_n <= 1.5 * 2 * 32767 / 40);
     puts("refine_test: ok");
     return 0;
 }

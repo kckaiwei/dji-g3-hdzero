@@ -512,3 +512,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+===================================================================
+tinkerglass-mod-analog-n3-bz (hook/n3_dsp_boot.h)
+===================================================================
+The Goggles N3's DSP reset through the L1C core: the trampoline words, its
+hook site and its trigger words, unchanged. From sdr/s2_sdr_daemon.c and
+sdr/s2_dsp_offload.h, https://github.com/zoladkow/tinkerglass-mod-analog-n3-bz
+(N3 port by TamairNV, https://github.com/TamairNV/analog-n3).
+
+Copyright (C) 2026 TamairNV
+
+GNU General Public License v3.0 or later. The full text is in LICENSE-GPL-3.0.txt.

@@ -8,16 +8,19 @@
 #define OFDM_OVERLAY_HUD_H
 
 #include "g3_analog_hud.h"
+#include "radio.h"
 #include "hud_warn.h"
 #include "settings.h"
 #include "tg_popup.h"
+
+#define HUD_DB_NONE (-1000)     /* no level measured: shown as "--", not as a number */
 
 typedef struct {
     unsigned ants;          /* active antenna bit: 1u << ant (0=R0, 1=R1, 2=A2, 3=A3) */
     uint32_t ant_pwr[4];    /* live RXDFE_POWER(0..3) & 0xffffff */
     int locked;             /* 1 when OFDM locked */
     int video;              /* 1 when receiving live frames */
-    int signal_db;          /* RF level est_dbm(peak, gain_db) */
+    int signal_db;          /* RF level est_dbm(peak, gain_db), or HUD_DB_NONE */
     int evm_db_x10;         /* OFDM EVM * 10 (e.g. -230 for -23.0 dB) */
     char channel[8];        /* e.g. "R1" */
     char mode_tag[8];       /* "720P", "540P", "1080", or "OFDM" */
@@ -25,6 +28,7 @@ typedef struct {
     int batt_charging;      /* 0 or 1 */
     int armed, rec_switch;  /* warn_in_t (hud_warn.h) */
     int lost;               /* 1: no new picture for WARN_LOST_US (SIGNAL LOST, with the warnings) */
+    int held, held_s;       /* 1: the last picture is held (hold.h), for held_s seconds: SIGNAL LOST · N S, also without warnings */
 } hud_in_t;
 
 #define HUD_BATTERY_MISSED 7

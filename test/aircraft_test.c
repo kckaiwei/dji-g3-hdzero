@@ -107,22 +107,41 @@ static void leaves_the_menu_alone_without_a_tile_to_copy(void) {
     set_fn()(NULL, STOCK);                                             /* no row was handed out: stock */
     CHECK(g_set_called == 1 && requests(text, sizeof text) == 0);
 }
-static void opens_nothing_while_analog_has_the_radio(void) {
+static void only_manual_opens_while_analog_has_the_radio(void) {
     char text[64];
     fresh();
     ew_syms_t s = syms();
     CHECK(ofdm_aircraft_install(&s) == 1);
     at_fn()(NULL, STOCK);
-    char lock[100];
-    snprintf(lock, sizeof lock, "%s/.analog.lock", g_dir);      /* a dot name: not a request */
+    char dir[100], lock[128];
+    snprintf(dir, sizeof dir, "%s/.analog", g_dir);      /* a dot name: not a request */
+    CHECK(mkdir(dir, 0700) == 0);
+    snprintf(lock, sizeof lock, "%s/service.lock", dir);
     const int fd = open(lock, O_RDWR | O_CREAT, 0644);
     CHECK(fd >= 0 && flock(fd, LOCK_EX) == 0);
     char prefix[100];
     snprintf(prefix, sizeof prefix, "%s/launch-", g_dir);
-    ofdm_aircraft_paths(prefix, lock);
+    ofdm_aircraft_paths(prefix, dir);
+    CHECK(ofdm_open_last() == 0 && requests(text, sizeof text) == 0);
     set_fn()(NULL, STOCK);
-    CHECK(g_posted == 1 && requests(text, sizeof text) == 0 && g_set_called == 0);   /* the menus close, nothing opens */
+    CHECK(g_posted == 1 && g_set_called == 0);
+    CHECK(requests(text, sizeof text) == 1 && !strcmp(text, "open_ofdm\n"));
     close(fd);
+    CHECK(ofdm_open_last() == 1);
+    CHECK(requests(text, sizeof text) == 1 && !strcmp(text, "open_ofdm --last\n"));
+}
+
+static void loads_the_tile_picture(void) {
+    char p[512];
+    snprintf(p, sizeof p, "%s", __FILE__);
+    char *slash = strrchr(p, '/');
+    snprintf(slash ? slash + 1 : p, sizeof p - (size_t)(slash ? slash + 1 - p : 0), "../assets/tile.rgba");
+    CHECK(icon_load(p) == 1);
+    CHECK(g_icon[3] == 0);                                                      /* a corner: transparent */
+    int opaque = 0;
+    for (int i = 3; i < TILE_W * TILE_H * 4; i += 4) opaque += g_icon[i] == 255;
+    CHECK(opaque > TILE_W * TILE_H / 5);                                        /* and a picture in it */
+    CHECK(icon_load("/nonexistent/tile.rgba") == 0 && !g_icon_ok);
 }
 
 int main(void) {
@@ -130,13 +149,14 @@ int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/tg-ofdm-aircraft-XXXXXX");
     if (!mkdtemp(g_dir)) return 1;
     snprintf(prefix, sizeof prefix, "%s/launch-", g_dir);
-    snprintf(c, sizeof c, "%s/none.lock", g_dir);
+    snprintf(c, sizeof c, "%s/no-analog", g_dir);
     ofdm_aircraft_paths(prefix, c);
     adds_a_row_and_opens_the_list();
     ofdm_aircraft_paths(prefix, c);
     sits_above_another_mods_row();
     leaves_the_menu_alone_without_a_tile_to_copy();
-    opens_nothing_while_analog_has_the_radio();
+    only_manual_opens_while_analog_has_the_radio();
+    loads_the_tile_picture();
     snprintf(c, sizeof c, "rm -rf %s", g_dir);
     if (system(c) != 0) fails++;
     puts(fails ? "FAILED" : "ok");

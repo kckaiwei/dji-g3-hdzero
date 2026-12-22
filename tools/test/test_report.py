@@ -59,4 +59,12 @@ assert 'radio chip' in subprocess.run([sys.executable, fr.__file__, new, '--line
 os.unlink(new)
 os.unlink(path)
 os.unlink(old)
+# 540p90: 180 pictures in two seconds are all of them (and 120 at 720p60, as before)
+P90 = write([(E3T % (180 * i, 180 * i, 2, 320 * i, i, NEW)).replace('mode=720p60', 'mode=540p90') for i in range(1, 4)])
+assert fr.row(fr.groups(fr.read_log(P90), False)[0], 0)[3] == '100.0'
+CROP = write([(E3T % (90 * i, 90 * i, 2, 320 * i, i, NEW)).replace('mode=720p60', 'mode=540p90 crop') for i in range(1, 4)])
+assert fr.row(fr.groups(fr.read_log(CROP), False)[0], 0)[3] == '50.0'
+assert fr.pictures('720p60') == 120 and fr.pictures('1080p30') == 60 and fr.pictures(None) == 120 and fr.pictures('none') == 120
+os.unlink(P90)
+os.unlink(CROP)
 print('report ok')

@@ -5,6 +5,11 @@
 #define OFDM_SETTINGS_H
 
 #define OFDM_SETTINGS_FILE "open_ofdm.conf"
+/* "DSP 4 antennas", our firmware: the LO 105 kHz below the channel (3.98 carriers of 26.37 kHz), so the receiver's DC
+ * and the spur around it at +45 dB sit at carrier -5 instead of -1, near the middle of the carriers that never carry data
+ * (-11..+3): 9 carriers from the first data carrier above instead of 5, 7 from the one below instead of 11
+ * (test/lo_offset_test.c). dev.conf lo_offset=0 puts it back, -79 puts it in the very middle (view/load.h). */
+#define OFDM_LO_OFFSET_4ANT 0            /* -105: spur 4 carriers further out; default once flown */
 
 enum { OFDM_ENGINE_E3T, OFDM_ENGINE_DSP /* 2 antennas */, OFDM_ENGINE_DSP4 /* 4 antennas */,
        OFDM_ENGINE_DSP4U /* 4 antennas, earlynerd's firmware of 67d9f44 unchanged (ant4u/) */ };
@@ -21,8 +26,11 @@ typedef struct {
     int match;      /* 1 = the panel refreshes at the camera's rate (genlock.h) */
     int direct;     /* 1 = rows are written into the picture that is on the panel */
     int lost;       /* 1 = SIGNAL LOST on the last picture after 0.3 s, and only a whole picture ends it */
+    int hold;       /* "On signal loss" (hold.h): seconds the last picture stays before the status page; 0 at once, -1 always */
     int panel_rows; /* with match: the panel reads its rows faster than they come (gl_timing_rows) */
     int match_first; /* with match: the panel is set before the pictures are shown and the recorder starts (panel_first.h) */
+    int video_mode; /* 0 Auto (what the VTX says), 1 720p60, 2 1080p30, 3 540p90: decoded so until the VTX names another */
+    int panel_90;   /* with match: 540p90 too gets the camera's rate, 90 Hz (gl_can); never tried on the goggles, dev.conf only */
     int osd_font;   /* OSD_FONT_* (osd_font.h): 1 = Betaflight's symbols, 2 = its letters too */
     int warnings;   /* WARNINGS_* (hud_warn.h) */
     int rec_switch; /* 1 = the OSD's "&0".."&9" is the pilot's record switch (always, but dev.conf rec_switch=0) */
@@ -33,6 +41,8 @@ typedef struct {
     int hide;       /* 1 = badly received blocks are drawn softer, from this picture alone */
     int conceal;    /* 1 = single broken blocks are replaced by what is around them or was there before (ofdm_conceal.h);
                      * 2 = and rows with many doubts by the picture before, whole ("Hide rows") */
+    int doubt_cells;/* 1 = with conceal 1, "Hide (cells)": DSP 4 antennas also sends the slicer's doubt of every carrier
+                     * (ap_ofdm4fd2/4sd2 + dsp_rpc4d), Hide judges a block by them (OFDM_CONCEAL_CELLS) */
     int rx;         /* OFDM_RX_* (ofdm_rx.h): 0 = as flown, 1 = v3, 2 = v4 */
     int dc_frame;   /* 1 = the DC is taken off each radio frame by its own mean (not with the receiver as flown) */
     int pair;       /* 1 = two sums of the antennas, made one per carrier (ofdm_pair.h); with v4 only */
@@ -41,8 +51,15 @@ typedef struct {
     int follow;     /* 1 = DSP with 4 antennas: our firmware, whose weights follow (ant4/README.md); 0 = upstream's */
     int follow_fast; /* with follow: the CP image whose forecast fits itself to the motion */
     int rx_log;     /* with follow or steady: the AP image that tells its state in the stream, for the log (rxlog.h) */
-    int steady;     /* follows too: the symbols wait 0.47 ms on the radio chip for weights of their own time */
+    int steady;     /* follows too: the symbols wait 0.47 ms on the radio chip for weights of their own time; 2: 0.31 ms */
     int follow_fix; /* with follow or steady: the AP image that corrects each bank by its own pilots after combining */
+    int watch_storm; /* dev.conf watch_storm=1: dsp_watch.h starts the stream anew in a restart storm too */
+    int fly_keep;    /* dev.conf fly_keep=1: ofdm_dsp_set_fly_keep */
+    int soft_reacq;  /* dev.conf soft_reacq=1: the watchdog has the radio search anew in the running stream first (reacq.h) */
+    int agc_max;     /* dev.conf agc_max=43: the 4-antenna AGC goes no higher (0: its own top, 45 dB) */
+    int lo_offset;   /* dev.conf lo_offset=-105: DSP 4 antennas (ours), the LO this many kHz from the channel (view/load.h) */
+    int carrier_marks; /* dev.conf carrier_marks=0 turns it off: ofdm_dsp_set_carrier_marks (bad_carriers.h) */
+    int hide_odd;   /* dev.conf hide_odd=1: Hide raises a row's doubt by its impossibly coded blocks (ofdm_conceal.h odd_rows) */
     int testmode;   /* dev.conf testmode=1: "What do these do?" also offers Next test and Restart tests */
     int dev;        /* 1 = dev.conf was there */
     int read;       /* 1 = the file was there; else all of this is defaults */
@@ -61,5 +78,7 @@ int ofdm_engine_pick(int cli, int raw_bw, const ofdm_settings_t *s);
  * when nothing follows, which is upstream's pair. Steadier picture in motion follows by itself and has a CP image of its own,
  * so Faster weights that follow do nothing with it. */
 int ofdm_dsp4_images(const ofdm_settings_t *s, const char **ap, const char **cp);
+/* 1: ofdm_dsp4_images gives the images with the slicer's doubts, which want dsp_rpc4d.bin */
+int ofdm_dsp4_doubts(const ofdm_settings_t *s);
 
 #endif /* OFDM_SETTINGS_H */

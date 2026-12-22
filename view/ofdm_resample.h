@@ -34,6 +34,7 @@ typedef struct {
     int32_t  sum_i, sum_q;
     double   mean_i, mean_q;
     int      dc_blocks;
+    int      dc_k;      /* blocks the DC average spans; 0: 64 */
     int      frame_mean;       /* 1: the DC of IQ66 frames is each frame's own mean (off after ofdm_resampler_init) */
     /* IQ44 path: output j of a period of `up` uses phase (j*down)%up at input offset (j*down)/up; jof: j of a phase.
      * s_off and hs (that phase's taps) run 3 outputs into the next period, so 4 outputs go at once across its end */

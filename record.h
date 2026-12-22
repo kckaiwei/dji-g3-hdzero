@@ -7,6 +7,8 @@
 #define HID __attribute__((visibility("hidden")))
 HID void ofdm_record_start(const tg_host *host);
 HID int  ofdm_record_runs(void);                            /* any thread */
+HID int  ofdm_record_cells_secs(void);                      /* any thread: seconds of the lossless recording while only it
+                                                             * runs (REC_CELLS), else -1 */
 HID int  ofdm_record_press(int trigger, int long_press);    /* any thread; 0: not ours */
 #define OFDM_RECORD_BY_QUICK_BAR 1
 /* The run directory, through which the viewer and the recorder tell each other (view/panel_first.h) */

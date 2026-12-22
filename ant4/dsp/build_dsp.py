@@ -86,6 +86,8 @@ OP_OFDM_FFT1024_2ANT = 24
 OP_OFDM_NCO_MIX_2ANT = 25
 OP_OFDM_UNPACK_4ANT  = 26
 OP_OFDM_MRC4_COMBINE = 27
+OP_OFDM_ROT_SLICE_DOUBT = 28  # dsp_rpc4d.bin only (--doubt): ROT_SLICE + 112 B of slicer doubts
+DOUBT_PATTERN_DMEM   = 0x0001FC00  # 64 B lane pattern of OP_OFDM_ROT_SLICE_DOUBT (dsp_rpc4d.bin only)
 
 # Joint 2-antenna 64x16 interleaved Radix-4 FFT1024 DMEM tables (inside reserved < 0x20000!)
 OFDM_2ANT_BITREV_A_DMEM = 0x0001D400  # 64 B  : [bitrev4(i)*2 * 256] (even rows = ANT A)
@@ -94,9 +96,10 @@ OFDM_2ANT_TW2D_DMEM     = 0x0001D800  # 8192 B: 64x32 duplicated W_1024^(r*m) fo
 OFDM_2ANT_TW16_Q15_DMEM = 0x0001F800  # 1024 B: 16x64 B Q15 broadcast W_32^k for Stage 4 nosc!
 
 
-def build_ofdm_2ant_fft_tables() -> bytes:
-    """Build DMEM blob @ 0x0001D400..0x0001FBFF for zero-deint fused-SHL3 2-ant 64x16 FFT1024."""
-    buf = bytearray(0x0001FC00 - OFDM_2ANT_BITREV_A_DMEM)
+def build_ofdm_2ant_fft_tables(doubt: bool = False) -> bytes:
+    """Build DMEM blob @ 0x0001D400..0x0001FBFF for zero-deint fused-SHL3 2-ant 64x16 FFT1024
+    (+ the 64 B doubt lane pattern @ 0x0001FC00 with `doubt`)."""
+    buf = bytearray((DOUBT_PATTERN_DMEM + 64 if doubt else 0x0001FC00) - OFDM_2ANT_BITREV_A_DMEM)
     bitrev_a = [kern._bitrev(i, 4) * 2 * 256 for i in range(16)]
     bitrev_b = [(kern._bitrev(i, 4) * 2 + 1) * 256 for i in range(16)]
     struct.pack_into("<16I", buf, 0x0000, *bitrev_a)
@@ -113,6 +116,8 @@ def build_ofdm_2ant_fft_tables() -> bytes:
     for k in range(16):
         w = kern._pack_tw(k, 32, div2=False)
         struct.pack_into("<16I", buf, tw16_off + k * 64, *([w] * 16))
+    if doubt:
+        struct.pack_into("<16I", buf, DOUBT_PATTERN_DMEM - OFDM_2ANT_BITREV_A_DMEM, *ofdm_kern.doubt_pattern_words())
     return bytes(buf)
 
 FFT1024_TEST_IN_DMEM      = 0x00020000
@@ -148,6 +153,7 @@ DEFAULT_STAGE_ADDR = 0x73350000  # inside quiet SHARERAM window 0x732f0000..0x73
 def build_dsp_rpc_container(
     stage_addr: int = DEFAULT_STAGE_ADDR,
     verify: bool = True,
+    doubt: bool = False,
 ) -> tuple[bytes, bytes, list[int]]:
     """
     Build the 100% clean-room persistent Sparrow2 DSP RPC engine container (`dsp_rpc.bin`).
@@ -232,7 +238,7 @@ def build_dsp_rpc_container(
         "do_ofdm_nco_mix_2ant",# 25 = OP_OFDM_NCO_MIX_2ANT
         "do_ofdm_unpack_4ant", # 26 = OP_OFDM_UNPACK_4ANT
         "do_ofdm_mrc4_combine",# 27 = OP_OFDM_MRC4_COMBINE
-    ]
+    ] + (["do_ofdm_rot_slice_doubt"] if doubt else [])  # 28 = OP_OFDM_ROT_SLICE_DOUBT
     for grp_start in range(0, len(all_targets), 4):
         chunk = all_targets[grp_start : grp_start + 4]
         for idx_in_grp, _ in enumerate(chunk):
@@ -531,6 +537,17 @@ def build_dsp_rpc_container(
     asm.br("cmd_done")
     asm.nop(2)
 
+    if doubt:
+        # OP 28: ROT_SLICE + doubts: a0 = params (as 22, thr_i32 >> 16 = D), a1 = 64 B out (64 B aligned),
+        #        a2 = 4352 B scratch, a3 = 48 B out (4 B aligned)
+        asm.label("do_ofdm_rot_slice_doubt")
+        _emit_reload_a0_a3(asm)
+        asm.call_label("sub_ofdm_rot_slice_doubt")
+        asm.nop(2)
+        asm.mov32_d(0, 0)
+        asm.br("cmd_done")
+        asm.nop(2)
+
     # OP 23: Zero-overhead in-DSP command-list batch executor!
     #   a0 = list_dmem (array of `a1` x 20-byte {op, a0, a1, a2, a3} descriptors)
     #   a1 = count (>= 1)
@@ -747,6 +764,9 @@ def build_dsp_rpc_container(
     ofdm_kern.emit_sub_ofdm_gather(asm,      label="sub_ofdm_gather")
     ofdm_kern.emit_sub_ofdm_mrc_combine(asm, label="sub_ofdm_mrc_combine")
     ofdm_kern.emit_sub_ofdm_rot_slice(asm,   label="sub_ofdm_rot_slice")
+    if doubt:
+        ofdm_kern.emit_sub_ofdm_rot_slice(asm, label="sub_ofdm_rot_slice_doubt", doubt=True,
+                                          mbox_a1=RPC_MBOX_A1_ADDR, pat_dmem=DOUBT_PATTERN_DMEM)
     ofdm_kern.emit_sub_ofdm_nco_mix_2ant(asm,label="sub_ofdm_nco_mix_2ant")
     ofdm_kern.emit_sub_ofdm_unpack_4ant(asm, label="sub_ofdm_unpack_4ant")
     ofdm_kern.emit_sub_ofdm_mrc4_combine(asm,label="sub_ofdm_mrc4_combine")
@@ -770,7 +790,7 @@ def build_dsp_rpc_container(
         kern.emit_sub_fft_stage(asm, n_vecs=nv, do_div2=True,  label=f"sub_stage_v{nv}_div2")
 
     sec0_pmem, words = asm.finalize(align_bytes=32)
-    ofdm_2ant_blob = build_ofdm_2ant_fft_tables()
+    ofdm_2ant_blob = build_ofdm_2ant_fft_tables(doubt=doubt)
 
     sec_list = [
         (1, 0x000002C0, sec0_pmem),
@@ -789,6 +809,8 @@ def build_dsp_rpc_container(
     if verify:
         verify_bootstrap(boot_words, container, stage_addr=stage_addr)
         verify_dsp_rpc(words, poll_pc=asm.labels["poll_loop"], tbls=tbls, ofdm_2ant_blob=ofdm_2ant_blob)
+        if doubt:
+            verify_rot_slice_doubt_op(words, poll_pc=asm.labels["poll_loop"], tbls=tbls, ofdm_2ant_blob=ofdm_2ant_blob)
 
     return boot_bytes, container, words
 
@@ -961,6 +983,60 @@ def verify_bootstrap(boot_words: list[int], container: bytes, stage_addr: int = 
         assert sim.cpm.get(0x1C) == stage_addr + d0.offset + 32
         assert sim.cpm.get(0x20) == d0.dst_addr
         assert sim.cpm.get(0x24) == (0x1C000000 | d0.size)
+
+
+def verify_rot_slice_doubt_op(
+    words: list[int],
+    poll_pc: int,
+    tbls: kern.FftTableLayout,
+    ofdm_2ant_blob: bytes,
+) -> None:
+    """OP 28 in the whole image: 2 symbols in one OP_EXEC_BATCH, nibbles + doubts against the references."""
+    import random
+    rng = random.Random(28)
+    poll_idx = (poll_pc - 0x000002C0) // 2
+    sim = ceva_sim.CevaSim(words, base_addr=0x000002C0, strict_timing=True, cpm_regs={0x24: 0})
+    sim.load_bytes(tbls.base_dmem, tbls.blob)
+    sim.load_bytes(OFDM_2ANT_BITREV_A_DMEM, ofdm_2ant_blob)
+    sim.run(start_addr=0x000002D0, stop_at={poll_pc}, max_packets=500)
+    assert sim.read_u32(RPC_MBOX_MAGIC_ADDR) == RPC_MAGIC_READY
+    exp = []
+    for f in range(2):
+        z = [(rng.randint(-9000, 9000), rng.randint(-9000, 9000)) for _ in range(1024)]
+        ang = rng.uniform(-3.0, 3.0)
+        rot_hi = (int(round(math.cos(ang) * 32767.0)), int(round(math.sin(ang) * 32767.0)))
+        rot_lo = (-rot_hi[0], -rot_hi[1])
+        thr, d = 2600 + 300 * f, 260 + 30 * f
+        base_f = (1 + (-9 + 17 * f) - 444) & 1023
+        sim.load_bytes(0x4C000 + f * 0x1000, b"".join(struct.pack("<hh", a, b) for a, b in z))
+        sim.load_bytes(0x2A800 + 0x580 + 32 * f, struct.pack(
+            "<8I", 0x4C000 + f * 0x1000, 0x53000 + f * 0x1C0, 0x24000,
+            (rot_hi[0] & 0xFFFF) | ((rot_hi[1] & 0xFFFF) << 16), (rot_lo[0] & 0xFFFF) | ((rot_lo[1] & 0xFFFF) << 16),
+            thr | (d << 16), base_f, 0))
+        exp.append((ofdm_kern._ref_rot_slice(z, rot_hi, rot_lo, thr, base_f),
+                    ofdm_kern._ref_rot_slice_doubt(z, rot_hi, rot_lo, thr, base_f, d)))
+    cmds = [(OP_OFDM_ROT_SLICE_DOUBT, 0x2A800 + 0x580 + 32 * f, 0x53800 + 0x40 * f, 0x27780, 0x53900 + 48 * f)
+            for f in range(2)]
+    for ci, entry in enumerate(cmds):
+        sim.load_bytes(0x2A800 + 20 * ci, struct.pack("<5I", *entry))
+    sim.write_u32(RPC_MBOX_A0_ADDR, 0x2A800)
+    sim.write_u32(RPC_MBOX_A1_ADDR, len(cmds))
+    sim.write_u32(RPC_MBOX_A2_ADDR, 0)
+    sim.write_u32(RPC_MBOX_A3_ADDR, 0)
+    sim.write_u32(RPC_MBOX_STAT_ADDR, 0)
+    sim.write_u32(RPC_MBOX_CMD_ADDR, OP_EXEC_BATCH)
+    pkt0 = sim.pkt
+    nxt = sim._exec_one(poll_idx, poll_pc)
+    sim.pkt += 1
+    sim.run(start_addr=0x000002C0 + nxt * 2, stop_at={poll_pc}, max_packets=50_000)
+    assert sim.read_u32(RPC_MBOX_STAT_ADDR) == RPC_STATUS_OK
+    for f in range(2):
+        assert sim.dump_bytes(0x53000 + f * 0x1C0, 448) == exp[f][0], f"OP 28 nibbles of symbol {f}"
+        got_d = sim.dump_bytes(0x53800 + 0x40 * f, 64) + sim.dump_bytes(0x53900 + 48 * f, 48)
+        assert got_d == exp[f][1], f"OP 28 doubts of symbol {f}"
+    print(f"[PASS] OP_OFDM_ROT_SLICE_DOUBT (28) x2 in OP_EXEC_BATCH: {sim.pkt - pkt0} pkts, "
+          f"nibbles + 2 x 896 doubt bits bit-exact")
+    ofdm_kern.verify_rot_slice_doubt()
 
 
 def verify_dsp_rpc(
@@ -1391,13 +1467,18 @@ def main() -> int:
                     help="Verify existing output files match freshly assembled bytes bit-for-bit.")
     ap.add_argument("--no-verify", action="store_true",
                     help="Skip CevaSim strict-timing verification.")
+    ap.add_argument("--doubt", action="store_true",
+                    help="Add OP 28 = OFDM_ROT_SLICE_DOUBT (for assets/dsp_rpc4d.bin; give -o).")
     ap.add_argument("--disasm", action="store_true",
                     help="Print disassembly of the generated RPC engine.")
     args = ap.parse_args()
 
+    if args.doubt and args.output == repo_root / "assets/dsp_rpc.bin":
+        raise SystemExit("--doubt writes a new image: give -o (e.g. ../assets/dsp_rpc4d.bin)")
     boot_bytes, container, words = build_dsp_rpc_container(
         stage_addr=args.stage_addr,
         verify=not args.no_verify,
+        doubt=args.doubt,
     )
 
     if args.check:
@@ -1416,7 +1497,7 @@ def main() -> int:
         print(f"[ok] Wrote {len(container)} B -> {args.output}")
         print(f"Clean-room DSP RPC engine: PMEM={len(words)*2} B @ 0x000002c0, "
               f"boot={len(boot_bytes)} B @ 0x{DEFAULT_BOOT_ADDR:08x}, "
-              f"stage=0x{args.stage_addr:08x}, container={len(container)} B (27 ops, FFT 64..2048)")
+              f"stage=0x{args.stage_addr:08x}, container={len(container)} B ({28 if args.doubt else 27} ops, FFT 64..2048)")
 
     if args.disasm:
         for ln in ceva_asm.disasm_words(words, 0x000002C0):

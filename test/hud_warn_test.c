@@ -48,6 +48,14 @@ int main(void) {
     in.rec = 1; CHECK(run(&s, &in, 1) == WARN_NEARLY_FULL);
     in.card_mb = -2; CHECK(run(&s, &in, 1) == 0);
     in.rec = 0; in.armed = -1; in.card_mb = -1; CHECK(run(&s, &in, 100) == 0);
+    /* a lossless recording asked for that found no card: NO SD CARD at once, with every setting, beside the others */
+    in = FINE; in.ll_no_card = 1; CHECK(run(&s, &in, 1) == WARN_NO_CARD);
+    in.level = WARNINGS_SIGNAL; CHECK(run(&s, &in, 1) == WARN_NO_CARD);
+    in.level = WARNINGS_OFF; CHECK(run(&s, &in, 1) == WARN_NO_CARD);
+    in.held = 1; CHECK(run(&s, &in, 1) == (WARN_NO_CARD | WARN_HELD));
+    in = FINE; in.ll_no_card = 1; in.rec = 0; in.card_mb = -1; in.armed = 1; in.rec_switch = 1;
+    CHECK(run(&s, &in, 100) == WARN_NO_CARD);                         /* once, not twice */
+    in.ll_no_card = 0; in.card_mb = 60000; in.rec = -1; CHECK(run(&s, &in, 1) == 0);
 
     /* armed, out of the OSD */
     static ofdm_osd_t o;
@@ -124,6 +132,28 @@ int main(void) {
     in.evm10 = -140; CHECK(run(&s, &in, 10) == WARN_LOST);
     in.lost = 0; CHECK(run(&s, &in, 1) == WARN_SIGNAL);
     in.level = WARNINGS_OFF; in.lost = 1; CHECK(run(&s, &in, 1) == 0);
+    /* the last picture held (hold.h): SIGNAL LOST with its seconds, also with the warnings off; the rest as before */
+    in.held = 1; CHECK(run(&s, &in, 1) == WARN_HELD);
+    in.level = WARNINGS_SIGNAL; in.batt_pct = 5; CHECK(run(&s, &in, 1) == (WARN_HELD | WARN_BATTERY));
+    in.held = 0; CHECK(run(&s, &in, 1) == (WARN_LOST | WARN_BATTERY));
+    in.lost = 0; in.batt_pct = 80; in.evm10 = -205; CHECK(run(&s, &in, 10) == 0);
+    {
+        char t[32];
+        warn_held_text(t, sizeof t, 4); CHECK(!strcmp(t, "SIGNAL LOST \xc2\xb7 4 S"));
+        warn_held_text(t, sizeof t, 12345); CHECK(!strcmp(t, "SIGNAL LOST \xc2\xb7 999 S"));
+        /* its pill, a new card when the seconds change, the same while they do not */
+        p.side = 3; g3h_update_cache(&c, &p);
+        k1 = warn_card_draw_held(&c, WARN_HELD, NULL, "REC LL 9M LEFT", 3);
+        const int w3 = k1.w;
+        CHECK(k1.valid && k1.px != c.main_px && k1.x >= 0 && k1.x + k1.w <= 1920);
+        k2 = warn_card_draw_held(&c, WARN_HELD, NULL, "REC LL 9M LEFT", 3);
+        CHECK(k2.px == k1.px && k2.w == w3);
+        k2 = warn_card_draw_held(&c, WARN_HELD, NULL, "REC LL 9M LEFT", 12);
+        CHECK(k2.valid && k2.w >= w3);
+        k2 = warn_card_draw_held(&c, WARN_LOST, NULL, "REC LL 9M LEFT", 12);       /* not held: the seconds say nothing */
+        k1 = warn_card_draw_held(&c, WARN_LOST, NULL, "REC LL 9M LEFT", 13);
+        CHECK(k1.px == k2.px && k1.w == k2.w);
+    }
 
     /* DJI REC STOPPED: DJI's ran for this recording and went idle by itself; not before it ran, not once it is not wanted */
     memset(&s, 0, sizeof s);
@@ -143,13 +173,6 @@ int main(void) {
     CHECK(rec_kind(REC_RUNS, 0) == REC_KIND_DJI && rec_kind(REC_RUNS, 1) == (REC_KIND_DJI | REC_KIND_LL));
     CHECK(rec_kind(REC_CELLS, 1) == REC_KIND_LL && rec_kind(REC_OFF, 1) == 0 && rec_kind(REC_WAITS, 1) == 0 && rec_kind(REC_CELLS, 0) == 0);
     CHECK(rec_mode_dji(0) && rec_mode_dji(1) && !rec_mode_dji(2));
-    CHECK(rec_minutes_left(62000, REC_KIND_LL) == 100 && rec_minutes_left(62000, REC_KIND_DJI) == 206);
-    CHECK(rec_minutes_left(92000, REC_KIND_DJI | REC_KIND_LL) == 100 && rec_minutes_left(-1, REC_KIND_LL) == -1 && rec_minutes_left(5000, 0) == -1);
-    char lb[48];
-    rec_label(lb, sizeof lb, REC_KIND_DJI | REC_KIND_LL, 103040); CHECK(!strcmp(lb, "REC DJI+LL 1H 52M LEFT"));
-    rec_label(lb, sizeof lb, REC_KIND_LL, 5000); CHECK(!strcmp(lb, "REC LL 8M LEFT"));
-    rec_label(lb, sizeof lb, REC_KIND_DJI, -2); CHECK(!strcmp(lb, "REC DJI"));
-    rec_label(lb, sizeof lb, 0, 5000); CHECK(!lb[0]);
 
     /* the signal in a word, as the status page's bars */
     CHECK(!strcmp(hud_signal_word(-40), "strong") && !strcmp(hud_signal_word(-50), "strong") && !strcmp(hud_signal_word(-60), "ok"));

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../view/agc_flown.h"
+#include "../view/agc.h"
 #include "../view/settings.h"
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -59,6 +60,21 @@ int main(void) {
     s = with("rx=v4\nlook_short=1\n");           CHECK(s.rx == 2 && s.look_short == 1);
 
     s = with("rx=something\n");                 CHECK(s.rx == 0);
+
+    /* as flown on the Goggles 3 (the N3 does not take this path) */
+    CHECK(!agc_flown_asks(0u, 149999u));
+    CHECK(agc_flown_asks(0u, 150000u));
+    CHECK(!agc_flown_due(0u, 149999u, 0));
+    CHECK(agc_flown_due(0u, 150000u, 0));
+    CHECK(agc_flown_gain(0u, 0, 0, RADIO_GAIN_MIN, 35) == 6);
+    CHECK(agc_flown_gain(0u, 1, 0, RADIO_GAIN_MIN, 35) == 6);
+    CHECK(agc_flown_due(1850u, 100000u, 0));
+    CHECK(agc_flown_gain(1850u, 0, 0, RADIO_GAIN_MIN, 35) == -9);
+    CHECK(!agc_flown_path(1, 0));  /* N3 Flown selection uses shared AGC */
+    CHECK(agc_flown_path(1, 1));
+    CHECK(!agc_flown_path(0, 1));
+    CHECK(agc_limit_gain_step(12, 30) == 15);
+    CHECK(agc_limit_gain_step(12, 6) == 6);
 
     uint64_t now = 0, la = 0, lb = 0;
     int ga = 12, gb = 12, judged = 0;

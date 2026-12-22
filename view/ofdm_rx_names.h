@@ -21,4 +21,5 @@
 #define ofdm_frontend_antenna_changed    RX_NAME(antenna_changed)
 #define ofdm_frontend_status             RX_NAME(status)
 #define ofdm_frontend_osd                RX_NAME(osd)
+#define ofdm_frontend_diag               RX_NAME(diag)
 #define ofdm_channel_gain                ofdm_v3_channel_gain     /* the flown receiver's and v3's are the same */

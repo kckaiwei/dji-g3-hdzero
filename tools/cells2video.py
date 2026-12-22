@@ -8,7 +8,7 @@
 
 Needs Python 3.8+, ffmpeg in the PATH and, the first time, a C compiler (cc, clang or gcc): it builds the
 converter tools/cells.c next to this script by itself. Windows: run it in WSL (Ubuntu), the card is under /mnt/<letter>.
-The card is only read. A recording that the goggles split into parts (OFDM_0001.cells, OFDM_0001_2.cells, ...) becomes
+The card is only read. Each video has the camera's rate (60 pictures a second, 90 for 540p90). A recording that the goggles split into parts (OFDM_0001.cells, OFDM_0001_2.cells, ...) becomes
 one video. Videos that are there already are skipped (--force makes them again).
 """
 import argparse
@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -51,6 +52,33 @@ def converter():
     if r.returncode:
         die("building failed:\n" + r.stderr[-2000:])
     return EXE
+
+
+def first_picture(path):
+    """(bytes, seconds) of the first picture of a .cells file (view/cells_file.h), or None."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(128)
+    except OSError:
+        return None
+    if len(h) < 128 or struct.unpack_from("<I", h, 0)[0] != 0x4C43464F or struct.unpack_from("<H", h, 4)[0] not in (1, 2):
+        return None
+    version, size = struct.unpack_from("<H", h, 4)[0], struct.unpack_from("<I", h, 8)[0]
+    band, long_every, frame = h[46], h[47], struct.unpack_from("<H", h, 48)[0]
+    period = struct.unpack_from("<I", h, 120)[0]                # 0 in files from before 0.2.3: the mode's rate then
+    early = struct.unpack_from("<I", h, 84)[0]                  # 540p90 test builds wrote it where marks and engine are now
+    if not period and version == 1 and not h[92] and 1000000 <= early <= 100000000:
+        period = early
+    period *= 1e-9
+    if not period and long_every:
+        period = (long_every * frame + 1) * 1056 / ((17 if band else 27) * 1e6) / long_every
+    return (size, period) if size and period else None
+
+
+def about_seconds(parts, mb):
+    """Length of a recording by the size of its first picture and its rate (60 or 90 a second); else 620 MB a minute."""
+    first = first_picture(parts[0])
+    return mb * 1e6 / first[0] * first[1] if first else mb / 620 * 60
 
 
 def card_folders():
@@ -88,7 +116,7 @@ def main():
     a.add_argument("-o", "--out", default="OpenOFDM-videos", help="folder for the videos (default ./OpenOFDM-videos)")
     a.add_argument("--no-osd", action="store_true", help="without the flight controller's OSD (default: drawn in, as in the goggles)")
     a.add_argument("--raw", action="store_true", help="broken blocks as received, not hidden (for comparing reception)")
-    a.add_argument("--native", action="store_true", help="the picture's own 960x720 pixels instead of 1280x720")
+    a.add_argument("--native", action="store_true", help="the picture's own pixels (720p60: 960x720, 540p: 720x536) instead of 16:9")
     a.add_argument("--small", action="store_true", help="smaller files for sharing (crf 23 instead of 16)")
     a.add_argument("--force", action="store_true", help="make videos again that exist already")
     a.add_argument("--list", action="store_true", help="only list the recordings found")
@@ -102,7 +130,7 @@ def main():
         die("no .cells recordings in " + ", ".join(paths))
     for name, parts in recs.items():
         mb = sum(os.path.getsize(f) for f in parts) / 1e6
-        print("%s: %d file%s, %.0f MB, about %.0f s" % (name, len(parts), "s" if len(parts) > 1 else "", mb, mb / 620 * 60))
+        print("%s: %d file%s, %.0f MB, about %.0f s" % (name, len(parts), "s" if len(parts) > 1 else "", mb, about_seconds(parts, mb)))
     if o.list:
         return
     if not shutil.which("ffmpeg"):

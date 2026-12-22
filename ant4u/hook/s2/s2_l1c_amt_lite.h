@@ -23,6 +23,7 @@ enum s2_amt_lite_command {
     S2_AMT_LITE_SET_GAIN = 7,        /* args: ant_mask, signed gain_ant2_db, signed gain_ant3_db */
     S2_AMT_LITE_SET_NCO = 8,         /* args: nco_step, 0, 0 */
     S2_AMT_LITE_SET_RX_TRIM = 9,     /* args: packed 4 x int8 Band 4 LUT step trims (A0..A3), 0, 0 */
+    S2_AMT_LITE_N3_DC_DIAG = 20,     /* N3 builds only. args: 0 = measure (RUNNING), 1 = put word a1 in reserved_ext */
     S2_AMT_LITE_CAL_DCOC = 10,       /* args: ant_mask (0=active), mode (0=cal, 1=reset 0x08), 0 */
 };
 
@@ -45,6 +46,12 @@ enum s2_amt_lite_status {
     S2_AMT_LITE_TIMEOUT = 8,
     S2_AMT_LITE_CLOCK_UNLOCKED = 9,
 };
+
+/* S2_AMT_LITE_N3_DC_DIAG: for two gains (the tuned one, 36 dB), with the digital DC removal on and then off:
+ * 4 words of DC per lane, then per RF bank 5, 6, 7 and register 0x4e..0x51 4 words of how far each lane's DC moved
+ * from register value 0 to 15. A word is int16 I | int16 Q << 16, in sixteenths of an ADC step. */
+#define S2_N3_DC_DIAG_BLOCK (4u + 3u * 4u * 4u)
+#define S2_N3_DC_DIAG_WORDS (4u * S2_N3_DC_DIAG_BLOCK)
 
 struct s2_amt_lite_tune {
     uint32_t center_khz;

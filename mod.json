@@ -1,22 +1,23 @@
 {
   "schema": 3,
-  "sdk": "^1.0.0",
+  "sdk": "^1.5.0",
   "id": "open_ofdm",
   "name": "OpenOFDM",
-  "version": "0.2.2",
+  "version": "0.2.3-dev",
   "summary": "OpenOFDM 5.8 GHz digital FPV receiver using the goggles' own Sparrow2 radio.",
-  "description": "Receives 5.8 GHz OFDM digital FPV video on DJI Goggles 3 with the built-in Sparrow2 radio, no external module. Demodulates on the radio chip (DSP, recommended: lowest latency) or on the main processor (E3T, for 540p60). E3T demodulator by yi5 (0x796935), DSP engine by earlynerd, based on fpvDROID/kepyur's OFDM decoder and OpenDJI/tinkerglass's Sparrow2 receive hook. Alpha: firmware 01.00.1600 only.",
+  "description": "Receives 5.8 GHz OFDM digital FPV video on DJI Goggles 3 and N3 with the built-in Sparrow2 radio, no external module. Demodulates on the radio chip (DSP, recommended: lowest latency) or on the main processor (E3T, for 540p60). E3T demodulator by yi5 (0x796935), DSP engine by earlynerd, based on fpvDROID/kepyur's OFDM decoder and OpenDJI/tinkerglass's Sparrow2 receive hook. Alpha: Goggles 3 firmware 01.00.1600; Goggles N3 01.00.0900 (E3T, bench only).",
   "authors": [
     { "name": "fpvdangy", "github": "https://github.com/fpvdangy" },
     { "name": "yi5 (0x796935)", "github": "https://github.com/0x796935" },
-    { "name": "earlynerd", "github": "https://github.com/earlynerd" }
+    { "name": "earlynerd", "github": "https://github.com/earlynerd" },
+    { "name": "Spacebug", "github": "https://github.com/SpaceBug199" }
   ],
   "license": "AGPL-3.0-or-later",
   "links": {
     "source": "https://github.com/fpvdangy/dji-goggles-3-dangy-ofdm",
     "issues": "https://github.com/fpvdangy/dji-goggles-3-dangy-ofdm/issues"
   },
-  "platforms": { "zv902": "1.0.1600" },
+  "platforms": { "zv902": "1.0.1600", "zv300": "1.0.900" },
   "default": false,
   "maturity": "alpha",
   "capabilities": [
@@ -28,13 +29,13 @@
     "opens the last channel after power-on (can be turned off)",
     "adds OPENOFDM to Select Aircraft, a channel selector to Apps and a status row to Home"
   ],
-  "assets": ["assets/icon.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin", "assets/ap_ofdm.bin", "assets/ap_ofdm4.bin", "assets/cp_ofdm4.bin", "assets/dsp_rpc4.bin", "assets/ap_ofdm4f2.bin", "assets/cp_ofdm4f2.bin", "assets/cp_ofdm4g2.bin", "assets/ap_ofdm4fl2.bin", "assets/ap_ofdm4u3.bin", "assets/cp_ofdm4u2.bin", "assets/ap_ofdm4s2.bin", "assets/cp_ofdm4s2.bin", "assets/ap_ofdm4sl2.bin", "assets/ap_ofdm4h2.bin", "assets/ap_ofdm4hl2.bin", "assets/ap_ofdm4sh2.bin", "assets/ap_ofdm4shl2.bin"],
+  "assets": ["assets/icon.rgba", "assets/tile.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin", "assets/dsp_rpc_fe.bin", "assets/fe27_test.bin", "assets/fe27_live.bin", "assets/ap_ofdm.bin", "assets/ap_ofdm4.bin", "assets/cp_ofdm4.bin", "assets/dsp_rpc4.bin", "assets/ap_ofdm4f2.bin", "assets/cp_ofdm4f2.bin", "assets/cp_ofdm4g2.bin", "assets/ap_ofdm4fl2.bin", "assets/ap_ofdm4u3.bin", "assets/cp_ofdm4u2.bin", "assets/ap_ofdm4s2.bin", "assets/cp_ofdm4s2.bin", "assets/ap_ofdm4sl2.bin", "assets/ap_ofdm4h2.bin", "assets/ap_ofdm4hl2.bin", "assets/ap_ofdm4sh2.bin", "assets/ap_ofdm4shl2.bin", "assets/ap_ofdm4s8.bin", "assets/ap_ofdm4s8l.bin", "assets/ap_ofdm4s8h.bin", "assets/ap_ofdm4s8hl.bin", "assets/cp_ofdm4s8.bin", "assets/ap_ofdm4fd2.bin", "assets/ap_ofdm4sd2.bin", "assets/dsp_rpc4d.bin"],
   "build": {
-    "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c", "record.c", "rec_times.c", "movtime.c"] },
+    "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c", "record.c", "rec_times.c", "movtime.c", "see_through.c"] },
     "bins": {
       "channels": { "src": ["channels.c"], "use": ["ui"] },
-      "explain": { "src": ["explain.c"], "use": ["ui"] },
-      "open_ofdm_view": { "src": ["view/*.c"], "libs": ["dl", "m"], "cflags": ["-O3", "-ffast-math", "-mcpu=cortex-a55"] }
+      "explain": { "src": ["explain.c"], "use": ["ui"], "cflags": ["-DOFDM_TESTMODE"] },
+      "open_ofdm_view": { "src": ["view/*.c"], "libs": ["dl", "m"], "cflags": ["-O3", "-ffast-math", "-mcpu=cortex-a55+fp16+dotprod", "-fno-math-errno", "-fno-trapping-math"] }
     },
     "images": {
       "radio_hook.bin": { "src": "hook/hook.c", "ld": "hook/hook.ld", "max": 24576 },
@@ -48,7 +49,8 @@
         "max": 65536
       },
       "l1c_ofdm4.bin": { "src": "ant4/hook/l1c_ofdm.c", "ld": "ant4/hook/l1c_ofdm.ld", "max": 65536 },
-      "l1c_ofdm4u.bin": { "src": "ant4u/hook/l1c_ofdm.c", "ld": "ant4u/hook/l1c_ofdm.ld", "max": 65536 }
+      "l1c_ofdm4u.bin": { "src": "ant4u/hook/l1c_ofdm.c", "ld": "ant4u/hook/l1c_ofdm.ld", "max": 65536 },
+      "l1c_ofdm4n.bin": { "src": "ant4u/hook/l1c_ofdm.c", "ld": "ant4u/hook/l1c_ofdm.ld", "max": 65536, "cflags": ["-DS2_BOARD_N3"] }
     }
   },
   "config": {
@@ -98,9 +100,9 @@
       "type": "enum",
       "label": "Glitch cleanup",
       "default": "Hide",
-      "options": ["Show", "Soften", "Hide", "Hide rows"],
+      "options": ["Show", "Soften", "Hide", "Hide rows", "Hide (cells)"],
       "live": true,
-      "help": "Soften: bad blocks drawn soft. Hide: odd blocks from the last pictures; Hide rows: whole rows too. E3T: Hide softens.",
+      "help": "Soften: bad blocks drawn soft. Hide: odd blocks from the last pictures; Hide rows: whole rows too. Hide (cells): by each carrier's doubt (test). E3T: Hide softens.",
       "when": { "ui_mode": "Advanced" }
     },
     "recording": {
@@ -109,7 +111,7 @@
       "default": "Lossless (60 fps)",
       "options": ["Off", "DJI (30 fps)", "Lossless (60 fps)", "Both"],
       "live": true,
-      "help": "What Record and the radio switch start. Lossless: every picture, 620 MB/min, folder OpenOFDM; tools/cells2video.py makes MP4s."
+      "help": "What Record and the radio switch start. Lossless: every picture (60 or 90/s), 620 MB/min, folder OpenOFDM; tools/cells2video.py makes MP4s."
     },
     "rec_start": {
       "type": "enum",
@@ -141,6 +143,14 @@
       "live": true,
       "help": "Antenna, channel, signal, mode, battery. Center: a strip at the edge."
     },
+    "hold": {
+      "type": "enum",
+      "label": "On signal loss",
+      "default": "Last picture 8 s",
+      "options": ["Search page at once", "Last picture 5 s", "Last picture 8 s", "Last picture 15 s", "Last picture 30 s", "Last picture always"],
+      "live": true,
+      "help": "Keeps the last picture with SIGNAL LOST and the seconds while it searches; then the search page. At once: as before."
+    },
     "band": {
       "type": "enum",
       "label": "RF Band",
@@ -149,6 +159,14 @@
       "live": true,
       "help": "Auto detects Wide (720p60, 540p90, 1080p30) or Narrow (540p60); DSP: Wide.",
       "when": { "ui_mode": "Advanced" }
+    },
+    "video_mode": {
+      "type": "enum",
+      "label": "Video mode",
+      "default": "Auto",
+      "options": ["Auto", "720p60", "1080p30", "540p90"],
+      "live": true,
+      "help": "Auto: the mode the VTX sends. A fixed mode is decoded even before the VTX names it; if the VTX names another, that one counts. 540p90: panel at 90 Hz. 540p90 needs a 90 fps VTX and camera (Race V3 + Nano 90). Not flown. N3: panel stays 60 Hz."
     },
     "aspect": {
       "type": "enum",
@@ -172,7 +190,7 @@
       "label": "Panel at camera rate",
       "default": true,
       "live": true,
-      "help": "Panel at the camera's 60 Hz: about 6 ms less latency. Black for a moment when set, only while DISARMED if it can.",
+      "help": "Panel at the camera's 60 Hz: about 6 ms less latency. Black for a moment when set, only while DISARMED if it can. 540p90: 100 Hz.",
       "when": { "ui_mode": "Advanced" }
     },
     "match_first": {
@@ -259,7 +277,9 @@
       "run": "explain",
       "kind": "app",
       "priority": 211
-    }
+    },
+    { "label": "Next test", "run": "channels", "args": ["--next-test"], "priority": 212, "kind": "hidden" },
+    { "label": "Restart tests", "run": "channels", "args": ["--restart-tests"], "priority": 213, "kind": "hidden" }
   ],
   "home": {
     "order": 26,

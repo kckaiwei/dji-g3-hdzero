@@ -27,6 +27,10 @@ SECTIONS
         __cp_bss_end = .;
     } > CP_RAM
 
+    .cp_stack (NOLOAD) : ALIGN(8) {
+        *(.cp_stack)
+    } > CP_RAM
+
     /DISCARD/ : {
         *(.ARM.exidx*)
         *(.ARM.extab*)

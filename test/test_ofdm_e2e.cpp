@@ -1132,14 +1132,14 @@ static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mo
 /* Phase C end-to-end test: 2-antenna 27.000 MS/s TX -> Sparrow2 AP+DSP s2_ofdm_demod.h
  * (gather + Q15 MRC + rot_slice -> 480 B/sym s2_ofdm_sym_pkt) -> host ofdm_frontend_push_s2_pkt(). */
 static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode,
-                                     ofdm_band_t band, uint8_t exp_status, double cfo_hz) {
+                                     ofdm_band_t band, uint8_t exp_status, double cfo_hz, double sec = 0.25) {
     kp::hdztx::Options opt;
     opt.mode = &tx_mode;
     opt.offset_hz = cfo_hz;
     opt.status = exp_status;
     kp::hdztx::Transmitter tx(opt);
 
-    const size_t n40 = 10000000;
+    const size_t n40 = size_t(sec * 40e6);
     std::vector<int16_t> iq40(n40 * 2);
     tx.next(iq40.data(), nullptr, n40);
 
@@ -1292,8 +1292,11 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
     ofdm_frontend_status(fe, &st);
     const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     const uint64_t max_drop = (&tx_mode == &hdz::k720p60) ? 0u : 2u;
+    /* the frames sent in sec, less the two before the mode was told, the first and the last */
+    const double per_frame = (double(tx_mode.long_every) * tx_mode.frame + 1.0) / tx_mode.long_every;
+    const int least = int(sec * 27e6 / (double(hdz::T) * per_frame)) - 4;
     const bool pass = st.locked && st.dropped <= max_drop &&
-                      ctx.frames >= 5 && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
+                      ctx.frames >= std::max(5, least) && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
                       st.evm_db <= -18.0 && osd->have_status && osd->status[0] == exp_status;
     std::printf("[%s] syms=%u sh=%d locked=%d mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d row_mis=%d %s\n",
                 label, syms_out, dem.sh, st.locked, st.mode ? st.mode->name : "?",
@@ -1302,6 +1305,109 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
                 ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
     ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
+}
+
+/* One transmitter for `sec` seconds over the native 27.000 MS/s IQ66 path (E3T), at a given SNR and with or without
+ * fades: what came of its frames. For comparing 540p90 (284 symbols a frame, 90 a second) with 720p60 (426, 60) under
+ * the same channel. */
+struct LongRun {
+    const char *mode = nullptr;
+    uint64_t frames = 0, dropped = 0;
+    int shown = 0, bars_ok = 0, row_mis = 0;
+    bool locked = false, status_ok = false;
+};
+
+static LongRun run_hw27_long(const hdz::Mode &tx_mode, int status, double snr_db, bool fades, double sec) {
+    kp::hdztx::Options opt;
+    opt.mode = &tx_mode;
+    opt.offset_hz = -15500.0;
+    opt.status = status;
+    opt.snr_db = snr_db;
+    opt.seed = 90u;
+    /* fades of 40 ms down to 3 % every 0.25 s: a few frames each, at another place in the frame every time */
+    if (fades) opt.fade_a = [](double t) { const double p = std::fmod(t, 0.25); return (p > 0.1 && p < 0.14) ? 0.03 : 1.0; };
+    kp::hdztx::Transmitter tx(opt);
+
+    const size_t n40 = size_t(sec * 40e6);
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+    std::vector<int16_t> iq27;
+    resample_40_to_2700_hq(iq40, iq27);
+    std::vector<int16_t>().swap(iq40);
+    const size_t n27 = iq27.size() / 2;
+    const uint32_t FR27 = 21152u;
+
+    uint32_t peak = 0;
+    for (size_t i = 0; i < iq27.size(); i += 32) peak = std::max(peak, uint32_t(std::abs(int(iq27[i]))));
+    uint32_t shift = iqp_pick_shift(IQP_FMT_IQ66_27M, peak, 99u);
+
+    LongRun r;
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, OFDM_BAND_WIDE);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 27000000u, 0.0, OFDM_BAND_WIDE) < 0) return r;
+    CheckCtx ctx;
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
+    std::vector<uint8_t> pkt(iqp_payload_bytes(IQP_FMT_IQ66_27M, FR27) + 4u);
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR27));
+    for (size_t off = 0; off + FR27 <= n27; off += FR27) {
+        uint32_t fpk = 0;
+        for (size_t i = off; i < off + FR27; i += 16)
+            fpk = std::max({ fpk, uint32_t(std::abs(int(iq27[2 * i]))), uint32_t(std::abs(int(iq27[2 * i + 1]))) });
+        const uint32_t frame_shift = shift;
+        ofdm_pack_iq66_27m_ref(iq27.data() + 2 * off, FR27, uint8_t(frame_shift), pkt.data());
+        shift = iqp_pick_shift(IQP_FMT_IQ66_27M, fpk, frame_shift);
+        const size_t got = ofdm_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+    }
+    ofdm_frontend_drain(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
+    r.mode = st.mode ? st.mode->name : "?";
+    r.frames = st.frames;
+    r.dropped = st.dropped;
+    r.shown = ctx.frames;
+    r.bars_ok = ctx.bar_checks_ok;
+    r.row_mis = ctx.row_mismatches;
+    r.locked = st.locked;
+    r.status_ok = status < 0 || (osd->have_status && osd->status[0] == uint8_t(status));
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
+    return r;
+}
+
+/* 540p90 against 720p60 over the same channel, a second each: 540p90 has to bring its 90 pictures a second about as
+ * whole as 720p60 its 60, stay in its mode through fades and long frames (one in 11), and not lose more of its
+ * pictures than 720p60. Without the data link 540p90 is not told from 1080p30 by its symbols (mode.h ModeReader), and
+ * no picture may be shown as another mode's. */
+static int run_540p90_vs_720p60() {
+    int fail = 0;
+    struct Case { const char *name; double snr; bool fades; } cases[] = {
+        { "clean", 30.0, false }, { "12 dB", 12.0, false }, { "fades", 30.0, true },
+    };
+    for (const Case &c : cases) {
+        const double sec = 1.0;
+        const LongRun a = run_hw27_long(hdz::k720p60, 0x99, c.snr, c.fades, sec);
+        const LongRun b = run_hw27_long(hdz::k540p90, 0xEE, c.snr, c.fades, sec);
+        const double fa = double(a.shown) / (sec * 60.0), fb = double(b.shown) / (sec * 90.0);
+        const double ga = a.shown ? double(a.bars_ok) / a.shown : 0.0, gb = b.shown ? double(b.bars_ok) / b.shown : 0.0;
+        const bool ok = b.locked && b.status_ok && std::strcmp(b.mode, "540p90") == 0 &&
+                        fb >= fa - 0.08 && gb >= ga - 0.08 &&
+                        (c.fades || c.snr < 20.0 || (fb >= 0.9 && gb == 1.0 && b.row_mis == 0));
+        std::printf("[E3T 27.0M 1 s %-5s] 720p60: %d/%d shown (%.0f %%), whole %d, dropped %llu | 540p90: %d/%d shown (%.0f %%), "
+                    "whole %d, dropped %llu, mode %s (nv12 %d/%d) %s\n",
+                    c.name, a.shown, int(sec * 60), 100.0 * fa, a.bars_ok, (unsigned long long)a.dropped,
+                    b.shown, int(sec * 90), 100.0 * fb, b.bars_ok, (unsigned long long)b.dropped, b.mode, a.row_mis, b.row_mis,
+                    ok ? "ok" : "FAIL");
+        fail |= !ok;
+    }
+    /* No data link: whatever is shown must be 540p90's own pictures, never cells laid out as 720p60 or 1080p30 */
+    const LongRun n = run_hw27_long(hdz::k540p90, -1, 30.0, false, 0.5);
+    const bool n_ok = n.bars_ok == n.shown && (n.shown == 0 || std::strcmp(n.mode, "540p90") == 0);
+    std::printf("[E3T 27.0M 540p90 without data link] shown %d (whole %d), mode %s %s\n", n.shown, n.bars_ok, n.mode,
+                n_ok ? "ok" : "FAIL");
+    fail |= !n_ok;
+    return fail;
 }
 
 int main(int argc, char **argv) {
@@ -1360,6 +1466,9 @@ int main(int argc, char **argv) {
     /* Sparrow2 Phase C standalone 2-ant MRC demodulator (AP+DSP -> 480 B/sym s2_ofdm_sym_pkt -> thin host) */
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60",      hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0);
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90",      hdz::k540p90, OFDM_BAND_WIDE, 0xEE,  +8200.0);
+    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90 1 s",  hdz::k540p90, OFDM_BAND_WIDE, 0xEE,  +8200.0, 1.0);
+    /* 540p90 (90 pictures a second) over a second against 720p60 on the same channel */
+    fail |= run_540p90_vs_720p60();
 
     /* Verify clean-room NV12 pixel-QA analyzer accepts structured color-bar frames and rejects solid/snow frames */
     {

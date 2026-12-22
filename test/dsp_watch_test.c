@@ -34,8 +34,50 @@ static int play(const char *p) {
     return -1;
 }
 
+/* watch_storm: per slice R storm (resets, no picture, band -4 dB), B resets with broken pictures (error -7 dB),
+ * P a good picture shown, Z resets at noise (-12 dB), H healthy, F a fade (resets, good error, pictures); slices of 400 symbols at 250 ms. Returns the slice that fired and how, or -1 */
+static int play_storm(const char *pat, int on, int *kind) {
+    dsp_watch_t w = { .storm_on = on };
+    uint64_t t = 0, shown = 0;
+    dw_start(&w, t);
+    for (int k = 0; k < 12; k++) { t += DW_SLICE_US; w.shown = ++shown; dw_tick(&w, t); }      /* past the quiet start */
+    for (int i = 0; pat[i]; i++) {
+        const char c = pat[i];
+        for (int j = 0; j < 400; j++) {
+            const float pw = c == 'Z' ? 0.063f : c == 'H' || c == 'P' || c == 'F' ? 1.0f : 0.4f;
+            const double err = c == 'H' || c == 'P' || c == 'F' ? 0.02 : c == 'B' ? 0.2 : 0.0;
+            dw_sym(&w, pw, c == 'H' || c == 'P' || c == 'F', err);
+            if ((c == 'R' || c == 'Z' || c == 'B' || c == 'F') && j % 150 == 0) dw_reset(&w);
+        }
+        if (c == 'H' || c == 'P' || c == 'B' || c == 'F') shown += 15;
+        w.shown = shown;
+        t += DW_SLICE_US;
+        const int r = dw_tick(&w, t);
+        if (r) { *kind = r; return i; }
+    }
+    return -1;
+}
+
 int main(void) {
     int bad = 0;
+    struct { const char *name, *pat; int on, fire; } sc[] = {
+        { "storm, on", "HHRRRRRRRR", 1, 1 },
+        { "storm, off", "HHRRRRRRRRRRRR", 0, 0 },
+        { "storm with a picture every 0.5 s", "RPRPRPRPRPRPRPRP", 1, 0 },
+        { "storm, a picture each second", "RRRPRRRPRRRP", 1, 1 },
+        { "real loss at noise", "ZZZZZZZZZZZZZZZZ", 1, 0 },
+        { "resets, broken pictures coming", "HHBBBBBBBB", 1, 1 },
+        { "broken pictures, off", "HHBBBBBBBBBBBB", 0, 0 },
+        { "resets but good pictures", "FFFFFFFFFFFFFFFF", 1, 0 },
+        { "1 s of broken, then healthy", "BBBHHHHHHHHH", 1, 0 },
+        { "healthy", "HHHHHHHHHHHHHHHH", 1, 0 },
+    };
+    for (unsigned i = 0; i < sizeof sc / sizeof sc[0]; i++) {
+        int kind = 0;
+        const int at = play_storm(sc[i].pat, sc[i].on, &kind), ok = (at >= 0) == sc[i].fire && (at < 0 || kind == 2);
+        printf("%-34s %s (fires at slice %d, kind %d)\n", sc[i].name, ok ? "ok" : "WRONG", at, kind);
+        bad += !ok;
+    }
     struct { const char *name, *pat; int fire; } c[] = {
         /* 20795-807: restarts 2..6 per 2 s, gain stuck at +41..+45 dB */
         { "stuck, 2 restarts/2 s", "SSSNSSSNSSSNSSSNSSSNSSSN", 1 },

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The DSP engine's pictures keep their place when symbols in the middle of one are spoiled, skipped or come twice.
- * cc -Wall -Wextra -Iview -Igen -o t test/dsp_symbols_test.c view/ofdm_datalink.c view/ofdm_tables.c -lm && ./t */
+ * cc -Wall -Wextra -Iview -Igen -o t test/dsp_symbols_test.c view/ofdm_datalink.c view/ofdm_tables.c view/ofdm_blocks.c -lm && ./t */
 #include "../view/ofdm_rx_dsp.c"
 #include <stdio.h>
 
@@ -42,6 +42,9 @@ typedef struct {
     int other;                                  /* a transmitter with sequences of its own */
     int old;                                    /* the rule as it was */
     int doubt;                                  /* ofdm_dsp_set_doubt */
+    int nohdr;                                  /* picture AT's header unreadable: placed by the flywheel */
+    int mid;                                    /* picture AT's symbols at -10 dB (between BAD_SYM and BAD_KEEP) */
+    int keep;                                   /* ofdm_dsp_set_fly_keep */
 } what_t;
 
 static ofdm_dsp_count_t run(what_t w) {
@@ -52,6 +55,7 @@ static ofdm_dsp_count_t run(what_t w) {
     setenv("OFDM_SEQ", w.old ? "0" : "1", 1);
     ofdm_frontend_t *fe = ofdm_dsp_create(OFDM_BAND_WIDE);
     ofdm_dsp_set_doubt(fe, w.doubt);
+    ofdm_dsp_set_fly_keep(fe, w.keep);
     doubted = marked = 0;
     uint32_t idx = 0;
     int ph = 0, at = 0, tail = -1;              /* at: cells sent of this picture; tail: of the one before, sent as symbol 2 */
@@ -68,6 +72,8 @@ static ofdm_dsp_count_t run(what_t w) {
                 int *n = last ? &before : &at;
                 for (int i = 0; i < g_lay.n_cell[ph] && *n < 334800; i++, (*n)++)
                     code[g_lay.cell[ph][i] - B0] = from[*n] ^ g_lay.gx_cell[ph][i];
+            } else if (k != 2 && w.nohdr && p == AT) {
+                /* noise where the sequences were */
             } else if (k != 2) {
                 for (int i = 0; i < OFDM_EQ_NB; i++) {
                     const int bit = w.other ? (i * 7 + i / 5 + (k == 3)) & 1 : g_seq[k == 3 ? SEQ_SYNC : SEQ_FILL][i];
@@ -84,7 +90,7 @@ static ofdm_dsp_count_t run(what_t w) {
             if (in && n < w.ph_bad) told = (ph + 1) & 3;
             const uint8_t flags = loud || (in && n < w.ph_bad) ? 0x12 : 0x13;
             for (int twice = 0; twice <= (in && n < w.twice); twice++)
-                ofdm_dsp_push(fe, idx, (uint8_t)told, flags, 8192, loud ? 60000 : 300, 1.0f, dl, nib, on_frame, NULL);
+                ofdm_dsp_push(fe, idx, (uint8_t)told, flags, 8192, loud ? 60000 : (w.mid && p == AT && pic) ? 3277 : 300, 1.0f, dl, nib, on_frame, NULL);
         }
         tail = p;
     }
@@ -143,6 +149,22 @@ int main(void) {
     CHECK(!others() && came[AT] && !wrong[AT] && !c.kept);
     c = run((what_t){ .other = 1, .loud = 24 });
     CHECK(rows_wrong[AT] > 55 && !c.kept);
+
+    /* fly_keep: a picture placed by the flywheel (its header unreadable) whose symbols are all at -10 dB */
+    /* fly_keep: a picture placed by the flywheel (its header unreadable). (This harness's pictures do not keep the
+     * camera's rhythm, so the flywheel places it off by some symbols: only whether it is shown is checked.) */
+    run((what_t){ .nohdr = 1 });
+    CHECK(came[AT]);                            /* the flywheel places it */
+    run((what_t){ .nohdr = 1, .mid = 1 });
+    CHECK(!came[AT]);                           /* as it was: its symbols at -10 dB drop it, the last picture stands */
+    run((what_t){ .nohdr = 1, .mid = 1, .keep = 1 });
+    CHECK(came[AT]);                            /* fly_keep: shown */
+    run((what_t){ .nohdr = 1, .loud = 300, .keep = 1 });
+    CHECK(!came[AT]);                           /* fly_keep: symbols worse than -5 dB still drop it */
+    run((what_t){ .mid = 1, .keep = 1 });
+    CHECK(!others() && came[AT] && !wrong[AT]); /* with its header read nothing changes */
+    run((what_t){ .mid = 1 });
+    CHECK(!others() && came[AT] && !wrong[AT]);
     printf(fails ? "%d FAILED\n" : "dsp_symbols: ok\n", fails);
     return fails != 0;
 }

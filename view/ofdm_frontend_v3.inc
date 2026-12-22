@@ -981,6 +981,7 @@ struct ofdm_frontend {
     ofdm_datalink_t dl;
 
     uint64_t   frames, dropped, held;
+    struct { uint32_t bad, strct, overlap, told, lock, ok; } dg;   /* why frames were given up, for the log (counts only) */
     uint64_t   track_us, rot_us, eq_us, wait_us;
     double     evm_acc;
     link_evm_t evm_seen;
@@ -992,6 +993,11 @@ struct ofdm_frontend {
     int        read_run;
     uint64_t   unread_from;
     prefix_sums_t kept;   /* fe_acq_prefix: the last try's second half, when it found no prefix */
+
+    float      lo_ema_r[2][5], lo_ema_i[2][5];
+    float      lo_pwr_ema[2];
+    int        lo_center_bin[2];
+    uint32_t   lo_count[2];
 
     /* The equalizer (fe_equalize_in on) can run on a thread of its own: on the goggles' A55 tracker and equalizer
      * together needed two cores (2026-12-12). The tracker reads only prefix_asks, moves_read and frames of its
@@ -1047,10 +1053,15 @@ static void fe_fresh_symbols(ofdm_frontend_t *fe) {
     fe->bad = 0;
     fe->sym_in = fe->last_frame_sym = 0;
     fe->seen_frames = __atomic_load_n(&fe->frames, __ATOMIC_RELAXED);
+    memset(fe->lo_ema_r, 0, sizeof fe->lo_ema_r);
+    memset(fe->lo_ema_i, 0, sizeof fe->lo_ema_i);
+    memset(fe->lo_pwr_ema, 0, sizeof fe->lo_pwr_ema);
+    fe->lo_center_bin[0] = fe->lo_center_bin[1] = -1;
+    fe->lo_count[0] = fe->lo_count[1] = 0;
 }
 
 static void fe_eq_reset(ofdm_frontend_t *fe, int is_lock, int is_moved, uint32_t move_n) {
-    if (!is_lock && fe->in_frame) fe->dropped++;
+    if (!is_lock && fe->in_frame) { fe->dropped++; fe->dg.lock++; }
     fe->in_frame = 0;
     fe->rows_emitted = 0;
     fe->special_run = 0;
@@ -2197,7 +2208,7 @@ static void fe_start_frame(ofdm_frontend_t *fe, uint64_t s, int picture) {
     fe->frame_syms = fe->frame_bad = fe->frame_noise = 0;
     fe->picture.run = 0;
     fe->picture.header = seen;
-    if (fe->in_frame) fe->dropped++;
+    if (fe->in_frame) { fe->dropped++; fe->dg.overlap++; }
     fe->in_frame = 1;
     fe->have_start = 1;
     fe->frame_start = start;
@@ -2373,7 +2384,7 @@ static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
 
     fe_start_frame(fe, s, picture);
     if (fe->in_frame && !fe->frame_sched && !vm_symbol(&fe->vtx_mode, (int)(s - fe->frame_start), picture)) {
-        fe->in_frame = 0; fe->dropped++;
+        fe->in_frame = 0; fe->dropped++; fe->dg.strct++;
     }
 
     const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
@@ -2404,10 +2415,11 @@ static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
         if (fe->n_cells >= ofdm_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
             fe->in_frame = 0;
             if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
-                fe->dropped++;
+                fe->dropped++; fe->dg.bad++;
             } else {
                 __atomic_store_n(&fe->frames, fe->frames + 1u, __ATOMIC_RELAXED);
                 deliver = 1;
+                fe->dg.ok++;
             }
         }
     }
@@ -2416,7 +2428,7 @@ static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
         fe->told_packets = fe->dl.osd.packets;
         const ofdm_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
         if (tm && vm_told(&fe->vtx_mode, tm)) {
-            if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; }
+            if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; fe->dg.told++; }
             fe_mode_changed(fe);
             return;
         }
@@ -2507,6 +2519,58 @@ static float fe_pilot_fit(const float *restrict vr, const float *restrict vi, co
     return sqrtf(sr * sr + si * si) / (w + 1e-30f);
 }
 
+#if defined(__aarch64__)
+static void fe_cancel_lo_spur(ofdm_frontend_t *fe, float16_t *br, float16_t *bi) {
+#else
+static void fe_cancel_lo_spur(ofdm_frontend_t *fe, float *br, float *bi) {
+#endif
+    if (fe->fs < 15e6) return;
+    const double sgn = fe->conj ? -1.0 : 1.0;
+    const double f_cands[2] = { +500000.0, -500000.0 };
+    for (int t = 0; t < 2; t++) {
+        const double f_eff = sgn * f_cands[t] - fe->cfo;
+        const double cyc_per_sym = fmod(fabs(f_eff) * (double)OFDM_T / fe->fs, 1.0);
+        if (cyc_per_sym < 0.08 || cyc_per_sym > 0.92) continue;
+        double b_f = fmod(f_eff * (double)OFDM_N / fe->fs, (double)OFDM_N);
+        if (b_f < 0.0) b_f += (double)OFDM_N;
+        const int m0 = ((int)floor(b_f + 0.5)) & (OFDM_N - 1);
+        if (fe->lo_center_bin[t] != m0) {
+            memset(fe->lo_ema_r[t], 0, sizeof fe->lo_ema_r[t]);
+            memset(fe->lo_ema_i[t], 0, sizeof fe->lo_ema_i[t]);
+            fe->lo_pwr_ema[t] = 0.0f;
+            fe->lo_center_bin[t] = m0;
+            fe->lo_count[t] = 0u;
+        }
+        const double phi = wrap_d(sgn * 2.0 * M_PI * f_cands[t] * fe->nco_at / fe->fs - fe->nco_phase);
+        const float cs = (float)cos(phi), sn = (float)sin(phi);
+        const float er0 = fe->lo_ema_r[t][2], ei0 = fe->lo_ema_i[t][2];
+        const float coh_p = er0 * er0 + ei0 * ei0;
+        const int active = (fe->lo_count[t] >= 48u && coh_p > 0.22f * (fe->lo_pwr_ema[t] + 1e-12f));
+        const float alpha = fe->lo_count[t] < 32u ? (1.0f / 16.0f) : (1.0f / 64.0f);
+        for (int q = 0; q < 5; q++) {
+            const int idx = (m0 + q - 2) & (OFDM_N - 1);
+            const float yr = (float)br[idx], yi = (float)bi[idx];
+            const float ur = yr * cs + yi * sn;
+            const float ui = yi * cs - yr * sn;
+            if (q == 2) fe->lo_pwr_ema[t] += alpha * ((yr * yr + yi * yi) - fe->lo_pwr_ema[t]);
+            if (active) {
+                const float sr = fe->lo_ema_r[t][q] * cs - fe->lo_ema_i[t][q] * sn;
+                const float si = fe->lo_ema_r[t][q] * sn + fe->lo_ema_i[t][q] * cs;
+#if defined(__aarch64__)
+                br[idx] = (float16_t)(yr - sr);
+                bi[idx] = (float16_t)(yi - si);
+#else
+                br[idx] = yr - sr;
+                bi[idx] = yi - si;
+#endif
+            }
+            fe->lo_ema_r[t][q] += alpha * (ur - fe->lo_ema_r[t][q]);
+            fe->lo_ema_i[t][q] += alpha * (ui - fe->lo_ema_i[t][q]);
+        }
+        if (fe->lo_count[t] < 10000u) fe->lo_count[t]++;
+    }
+}
+
 static void fe_track(ofdm_frontend_t *fe) {
     while (fe->locked) {
         double w = fe->sym_t + OFDM_CP - BACK_SAMPLES;
@@ -2517,8 +2581,10 @@ static void fe_track(ofdm_frontend_t *fe) {
 
 #if defined(__aarch64__)
         double wph = fe_fft_symbol_track(fe, fe->sym_t, in->br, in->bi);
+        fe_cancel_lo_spur(fe, in->br, in->bi);
 #else
         double wph = fe_fft_symbol_track(fe, fe->sym_t, in->tr, in->ti);
+        fe_cancel_lo_spur(fe, in->tr, in->ti);
 #endif
 
         float vr[24], vi[24];
@@ -2962,6 +3028,14 @@ const ofdm_osd_t *ofdm_frontend_osd(const ofdm_frontend_t *fe) {
     return &fe->dl.osd;
 }
 
+/* Why frames were given up since the last call, then reset (this receiver's own counts; view.c's "pictures" line) */
+int ofdm_frontend_diag(ofdm_frontend_t *fe, char *out, size_t cap) {
+    const int n = snprintf(out, cap, "gave up: bad=%u struct=%u overlap=%u told=%u lock=%u; delivered=%u",
+                           fe->dg.bad, fe->dg.strct, fe->dg.overlap, fe->dg.told, fe->dg.lock, fe->dg.ok);
+    memset(&fe->dg, 0, sizeof fe->dg);
+    return n;
+}
+
 void ofdm_frontend_antenna_changed(ofdm_frontend_t *fe) {
     if (!fe || !fe->locked) return;
     fe_fresh_symbols(fe);
@@ -3040,7 +3114,7 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
     fe_start_frame(fe, s, picture);
     if (fe->in_frame && !fe->frame_sched && !vm_symbol(&fe->vtx_mode, (int)(s - fe->frame_start), picture)) {
         fe->in_frame = 0;
-        fe->dropped++;
+        fe->dropped++; fe->dg.strct++;
     }
 
     const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
@@ -3069,10 +3143,11 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
         if (fe->n_cells >= ofdm_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
             fe->in_frame = 0;
             if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
-                fe->dropped++;
+                fe->dropped++; fe->dg.bad++;
             } else {
                 __atomic_store_n(&fe->frames, fe->frames + 1u, __ATOMIC_RELAXED);
                 deliver = 1;
+                fe->dg.ok++;
             }
         }
     }
@@ -3081,7 +3156,7 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
         fe->told_packets = fe->dl.osd.packets;
         const ofdm_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
         if (tm && vm_told(&fe->vtx_mode, tm)) {
-            if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; }
+            if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; fe->dg.told++; }
             fe_mode_changed(fe);
             return;
         }

@@ -3,8 +3,12 @@
  * hud_warn — warnings beside the reception HUD (setting "Warnings"), for the two things a pilot cannot see in time:
  *   WEAK SIGNAL          the picture is breaking up. (No signal at all: the HUD says so.)
  *   SIGNAL LOST          no new picture for 0.3 s (WARN_LOST_US).
+ *   SIGNAL LOST · 4 S    the same while the last picture is held (hold.h, setting "On signal loss"), with the seconds since
+ *                        it; also with the warnings Off, as a picture that stands still must never pass for a live one.
  *   NO REC, SD FULL ...  the recorder does not run though it should: the switch says so, or the quad is armed.
  *   DJI REC STOPPED      DJI's recorder ran for this recording and went back to idle by itself.
+ *   NO SD CARD           also: a lossless recording was asked for and no card came within 5 s (cells_rec_no_card), for
+ *                        10 s, whatever the setting: the pilot's own press or switch gets an answer.
  * and for the goggles' battery. Beside them, in the same row: what is recorded and how long the card lasts (REC), and a
  * short note of the viewer's (hud_toast, 2 s). Decided every 200 ms by the HUD's thread; drawn only when it changes. Decided every 200 ms by the HUD's thread; drawn only when it changes.
  */
@@ -19,7 +23,7 @@
 #include "panel_first.h"
 
 enum { WARN_SIGNAL = 1, WARN_NO_REC = 2, WARN_NO_CARD = 4, WARN_FULL = 8, WARN_NEARLY_FULL = 16, WARN_BATTERY = 32,
-       WARN_LOST = 64, WARN_DJI_STOPPED = 128 };
+       WARN_LOST = 64, WARN_DJI_STOPPED = 128, WARN_HELD = 256 };
 /* From the REC_* that record.c tells (panel_first.h), -1: no word. A recording that only waits for the panel is no reason to warn. */
 static inline int warn_rec(int word) { return word == REC_RUNS || word == REC_CELLS ? 1 : word == REC_OFF ? 0 : -1; }
 enum { WARNINGS_OFF, WARNINGS_SIGNAL, WARNINGS_ALL };       /* the setting */
@@ -32,27 +36,6 @@ static inline unsigned rec_kind(int word, int ll_wished) {
 }
 /* Does the recording setting ("cells": Off = DJI only, Both, Lossless only) use DJI's recorder? */
 static inline int rec_mode_dji(int cells) { return cells != 2; }
-/* MB a minute. Lossless: measured, 720p60 as received. DJI: not measured on this mod; DJI's recorder writes the shown
- * picture at about 40 Mbit/s, so 300 MB a minute is a rough guess on the safe side */
-#define REC_MB_MIN_LL  620
-#define REC_MB_MIN_DJI 300
-static inline long rec_minutes_left(long card_mb, unsigned kind) {
-    const long rate = (kind & REC_KIND_DJI ? REC_MB_MIN_DJI : 0) + (kind & REC_KIND_LL ? REC_MB_MIN_LL : 0);
-    if (card_mb < 0 || !rate) return -1;
-    return card_mb / rate;
-}
-/* "REC DJI+LL 1H 52M LEFT"; empty while nothing is recorded */
-static inline void rec_label(char *out, size_t n, unsigned kind, long card_mb) {
-    static const char *const K[4] = { "", "DJI", "LL", "DJI+LL" };
-    if (!n) return;
-    *out = 0;
-    if (!(kind & 3u)) return;
-    const long m = rec_minutes_left(card_mb, kind);
-    if (m < 0) snprintf(out, n, "REC %s", K[kind & 3u]);
-    else if (m >= 60) snprintf(out, n, "REC %s %ldH %02ldM LEFT", K[kind & 3u], m / 60, m % 60);
-    else snprintf(out, n, "REC %s %ldM LEFT", K[kind & 3u], m);
-}
-
 /* The signal in a word, for the status page: by the estimated level in dBm, as its bars */
 static inline int hud_signal_bars(int dbm) { return dbm > -45 ? 5 : dbm > -55 ? 4 : dbm > -65 ? 3 : dbm > -75 ? 2 : dbm > -85 ? 1 : 0; }
 static inline const char *hud_signal_word(int dbm) {
@@ -99,8 +82,10 @@ typedef struct {
     long card_mb;                   /* free; -1 no card, -2 not known */
     int batt_pct, batt_charging;
     int lost;                       /* 1: no new picture for WARN_LOST_US */
+    int held;                       /* 1: and the last picture is held (hold.h): SIGNAL LOST with its seconds */
     int dji;                        /* 1 DJI's recorder runs, 0 not, -1 not known */
     int dji_wanted;                 /* the recording setting uses DJI's recorder (rec_mode_dji) */
+    int ll_no_card;                 /* 1: the lossless recording asked for ended at once, no SD card (cells_rec_no_card) */
 } warn_in_t;
 typedef struct { int weak, n_weak, n_rec, dji_ran; } warn_t;    /* all zero: nothing seen yet */
 
@@ -110,14 +95,17 @@ typedef struct { int weak, n_weak, n_rec, dji_ran; } warn_t;    /* all zero: not
 
 static inline unsigned warn_step(warn_t *s, const warn_in_t *in) {
     unsigned out = 0;
-    if (in->level == WARNINGS_OFF) { memset(s, 0, sizeof *s); return 0; }
+    const unsigned ll = in->ll_no_card ? WARN_NO_CARD : 0u;
+    if (in->level == WARNINGS_OFF) { memset(s, 0, sizeof *s); return (in->held ? WARN_HELD : 0u) | ll; }
     if (!in->locked || in->evm10 == 0) s->weak = s->n_weak = 0;
     else if (s->weak ? in->evm10 < WARN_EVM10_OK : in->evm10 > WARN_EVM10) {
         if (++s->n_weak >= (s->weak ? WARN_ROUNDS_OK : WARN_ROUNDS_WEAK)) { s->weak = !s->weak; s->n_weak = 0; }
     } else s->n_weak = 0;
-    if (in->lost) out |= WARN_LOST;
+    if (in->held) out |= WARN_HELD;
+    else if (in->lost) out |= WARN_LOST;
     else if (s->weak) out |= WARN_SIGNAL;
     if (in->batt_pct >= 0 && in->batt_pct <= WARN_BATTERY_AT && !in->batt_charging) out |= WARN_BATTERY;
+    out |= ll;
     if (in->level != WARNINGS_ALL) { s->n_rec = s->dji_ran = 0; return out; }
 
     const unsigned card = in->card_mb == -1 ? WARN_NO_CARD : in->card_mb >= 0 && in->card_mb < WARN_MB_FULL ? WARN_FULL :
@@ -179,9 +167,16 @@ static inline long warn_card(const char *mounts) {
 #define WARN_CARD_H 200
 typedef struct { const uint32_t *px; int x, y, w, h, valid, quiet; } hud_card_t;    /* quiet: may stay if it cannot be replaced */
 
-/* toast, rec: texts of their own in front of the warnings, NULL or "" none. The same as last time is not drawn again */
-static inline hud_card_t warn_card_draw_all(const g3h_cache_t *c, unsigned warn, const char *toast, const char *rec) {
+/* "SIGNAL LOST · 4 S": WARN_HELD's text, held_s seconds (hold.h) */
+static inline void warn_held_text(char *out, size_t n, int held_s) {
+    snprintf(out, n, "SIGNAL LOST \xc2\xb7 %d S", held_s < 0 ? 0 : held_s > 999 ? 999 : held_s);
+}
+
+/* toast, rec: texts of their own in front of the warnings, NULL or "" none. held_s: WARN_HELD's seconds. The same as last time
+ * is not drawn again */
+static inline hud_card_t warn_card_draw_held(const g3h_cache_t *c, unsigned warn, const char *toast, const char *rec, int held_s) {
     static const struct { unsigned bit; const char *text; uint32_t rgb, ink; } T[] = {
+        { WARN_HELD,        "SIGNAL LOST",         0xffb000u, 0x101010u },     /* (text: warn_held_text) amber: it searches */
         { WARN_LOST,        "SIGNAL LOST",         0xd81e1eu, 0xffffffu },
         { WARN_SIGNAL,      "WEAK SIGNAL",         0xd81e1eu, 0xffffffu }, { WARN_NO_REC,  "NO REC",     0xd81e1eu, 0xffffffu },
         { WARN_DJI_STOPPED, "DJI REC STOPPED",     0xd81e1eu, 0xffffffu },
@@ -189,7 +184,10 @@ static inline hud_card_t warn_card_draw_all(const g3h_cache_t *c, unsigned warn,
         { WARN_NEARLY_FULL, "SD NEARLY FULL",      0xffb000u, 0x101010u }, { WARN_BATTERY, "GOGGLES BATTERY", 0xffb000u, 0x101010u },
     };
     static uint32_t px[WARN_CARD_W * WARN_CARD_H];
-    static struct { int valid; unsigned warn; char toast[48], rec[48]; g3h_params_t main; int mv, mx, my, mw, mh; hud_card_t card; } last;
+    static struct { int valid; unsigned warn; int held_s; char toast[48], rec[48]; g3h_params_t main; int mv, mx, my, mw, mh; hud_card_t card; } last;
+    char ht[32];
+    warn_held_text(ht, sizeof ht, held_s);
+    if (!(warn & WARN_HELD)) held_s = -1;
     const int strip = c->main_valid;
     if (!toast) toast = "";
     if (!rec) rec = "";
@@ -197,7 +195,7 @@ static inline hud_card_t warn_card_draw_all(const g3h_cache_t *c, unsigned warn,
         last.valid = 0;
         return (hud_card_t){ c->main_px, c->main_x, c->main_y, c->main_w, c->main_h, strip, strip && c->last_main.cvbs_ok };
     }
-    if (last.valid && last.warn == warn && !strncmp(last.toast, toast, sizeof last.toast) && !strncmp(last.rec, rec, sizeof last.rec) &&
+    if (last.valid && last.warn == warn && last.held_s == held_s && !strncmp(last.toast, toast, sizeof last.toast) && !strncmp(last.rec, rec, sizeof last.rec) &&
         last.mv == strip && (!strip || (last.mx == c->main_x && last.my == c->main_y && last.mw == c->main_w && last.mh == c->main_h &&
                                         !memcmp(&last.main, &c->last_main, sizeof last.main))))
         return last.card;
@@ -211,7 +209,7 @@ static inline hud_card_t warn_card_draw_all(const g3h_cache_t *c, unsigned warn,
     if (*tt) pw += (int)(g3h_measure_text(tt, th) + 0.5f) + 2 * pad + gap;
     if (*rt) pw += (int)(g3h_measure_text(rt, th) + 0.5f) + 2 * pad + dot + gap;
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
-        if (warn & T[i].bit) pw += (int)(g3h_measure_text(T[i].text, th) + 0.5f) + 2 * pad + gap;
+        if (warn & T[i].bit) pw += (int)(g3h_measure_text(T[i].bit == WARN_HELD ? ht : T[i].text, th) + 0.5f) + 2 * pad + gap;
     const int under = !strip || c->main_y + c->main_h / 2 < 540;
     const int mid = strip ? c->main_x + c->main_w / 2 : 960;
     int x = mid - pw / 2, y = !strip ? WARN_TOP : under ? c->main_y + c->main_h : c->main_y - ph;
@@ -220,7 +218,7 @@ static inline hud_card_t warn_card_draw_all(const g3h_cache_t *c, unsigned warn,
     const int x0 = strip && c->main_x < x ? c->main_x : x, x1 = strip && c->main_x + c->main_w > x + pw ? c->main_x + c->main_w : x + pw;
     const int y0 = strip && c->main_y < y ? c->main_y : y, y1 = strip && c->main_y + c->main_h > y + ph ? c->main_y + c->main_h : y + ph;
     const int W = x1 - x0, H = y1 - y0;
-    if (W > WARN_CARD_W || H > WARN_CARD_H) return warn_card_draw_all(c, 0, NULL, NULL);
+    if (W > WARN_CARD_W || H > WARN_CARD_H) return warn_card_draw_held(c, 0, NULL, NULL, -1);
     memset(px, 0, (size_t)W * (size_t)H * 4u);
     for (int r = 0; strip && r < c->main_h; r++)
         memcpy(px + (size_t)(c->main_y - y0 + r) * (size_t)W + (c->main_x - x0), c->main_px + (size_t)r * (size_t)c->main_w, (size_t)c->main_w * 4u);
@@ -241,18 +239,22 @@ static inline hud_card_t warn_card_draw_all(const g3h_cache_t *c, unsigned warn,
     }
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
         if (!(warn & T[i].bit)) continue;
-        const float w = (float)((int)(g3h_measure_text(T[i].text, th) + 0.5f) + 2 * pad);
+        const char *text = T[i].bit == WARN_HELD ? ht : T[i].text;
+        const float w = (float)((int)(g3h_measure_text(text, th) + 0.5f) + 2 * pad);
         g3h_draw_rot_rrect(px, W, H, at + w * 0.5f, top + (float)ph * 0.5f, w * 0.5f - 2.0f, (float)ph * 0.5f - 3.0f, 10.0f, 1.0f, 0.0f, T[i].rgb, 0.90f);
-        g3h_draw_text(px, W, H, at + (float)pad - 1.0f, top + ((float)ph - th) * 0.5f, T[i].text, th, 2.0f, T[i].ink, 1.0f);
+        g3h_draw_text(px, W, H, at + (float)pad - 1.0f, top + ((float)ph - th) * 0.5f, text, th, 2.0f, T[i].ink, 1.0f);
         at += w + (float)gap;
     }
-    last.valid = 1; last.warn = warn; last.mv = strip;
+    last.valid = 1; last.warn = warn; last.held_s = held_s; last.mv = strip;
     snprintf(last.toast, sizeof last.toast, "%s", toast);
     snprintf(last.rec, sizeof last.rec, "%s", rec);
     last.mx = c->main_x; last.my = c->main_y; last.mw = c->main_w; last.mh = c->main_h;
     memcpy(&last.main, &c->last_main, sizeof last.main);
     last.card = (hud_card_t){ px, x0, y0, W, H, 1, 0 };
     return last.card;
+}
+static inline hud_card_t warn_card_draw_all(const g3h_cache_t *c, unsigned warn, const char *toast, const char *rec) {
+    return warn_card_draw_held(c, warn, toast, rec, -1);
 }
 static inline hud_card_t warn_card_draw(const g3h_cache_t *c, unsigned warn) { return warn_card_draw_all(c, warn, NULL, NULL); }
 #endif /* OFDM_HUD_WARN_H */

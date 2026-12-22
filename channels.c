@@ -24,11 +24,14 @@
 #include "tg_status.h"
 #include "tg_ui.h"
 #include "tgc.h"
+#include "paths.h"
+#include "analog.h"
 #include "view/ch_memo.h"
 #include "view/ofdm_channels.h"
 #include "view/scan_pick.h"
 #include "testplan.h"
 #include "view/dev_conf.h"
+#include "view/camera_view.h"
 
 #define NUM_CH OFDM_NUM_CH
 
@@ -140,15 +143,41 @@ typedef struct {
     char status[80];
 } view_t;
 
+/* Where the page goes. Goggles 3: the whole screen, on the video plane. Goggles N3: its stock live view keeps the video plane
+ * ("video plane busy"), so the page is a card over DJI's menu that core.display shows (tg_ui_open_popup, as the Analog mod's
+ * channel page, tinkerglass-mod-analog#33). The card is the canvas' rectangle OX, OY, OW x OH; the rest is not shown. */
+#define CH_POPUP (TG_TUNE_LAYOUT == 2)
+#if CH_POPUP
+#define OX      340             /* the library's card (ui_internal.h POP_*) */
+#define OY      70
+#define OW      1240
+#define OH      940
+#define BAR_H   84
+#define PAN_X   OX
+#define PAN_W   OW
+#define SIDE_W  270
+#define SIDE_PAD 36
+#define PAGE_X  (PAN_X + SIDE_W + 30)
+#define PAGE_W  (PAN_X + PAN_W - PAGE_X - 30)
+#define CELL_W  ((PAGE_W - 40) / 3)
+#define CELL_H  120
+#define GRID_Y  (OY + 300)
+#else
+#define OX      0
+#define OY      0
+#define OW      TG_UI_W
+#define OH      TG_UI_H
 #define BAR_H   84
 #define PAN_X   120
 #define PAN_W   (TG_UI_W - 2 * PAN_X)
 #define SIDE_W  440
+#define SIDE_PAD 50
 #define PAGE_X  (PAN_X + SIDE_W + 40)
 #define PAGE_W  (PAN_X + PAN_W - PAGE_X - 40)
 #define CELL_W  360
 #define CELL_H  140
 #define GRID_Y  360
+#endif
 
 static void draw_bars(tg_ui *ui, int x, int y, int level) {
     for (int i = 0; i < 5; i++) {
@@ -179,6 +208,8 @@ static void draw_cell(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH], i
     if (!row) snprintf(s, sizeof s, "below range");
     else if (row->scanned) snprintf(s, sizeof s, "%d MHz  %d dBm", OFDM_CH[i].freq_mhz, row->dbm);
     else snprintf(s, sizeof s, "%d MHz", OFDM_CH[i].freq_mhz);
+    if (row && row->scanned && tg_ui_text_width(ui, TG_FONT_SMALL, s) > CELL_W - 72 - 8)     /* a narrow cell (the N3's card) */
+        snprintf(s, sizeof s, "%d  %d dBm", OFDM_CH[i].freq_mhz, row->dbm);
     const int lh = tg_ui_line_height(ui, TG_FONT_SMALL);
     int fy = note ? y + CELL_H - 8 - 2 * lh : y + 84;
     if (fy < y + 72) fy = y + 72;                            /* under the bars */
@@ -194,6 +225,22 @@ static void draw_cell(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH], i
 
 static void draw(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH]) {
     char s[96];
+#if CH_POPUP
+    /* the card: its corners stay clear (never drawn), the header over a rule, the sidebar beside a line */
+    tg_ui_rect(ui, OX, OY, OW, OH, 40, C_PANEL);
+    tg_ui_rect(ui, OX + 30, OY + BAR_H, OW - 60, 2, 0, C_RULE);
+    tg_ui_rect(ui, PAN_X + SIDE_W, OY + BAR_H + 30, 2, OH - BAR_H - 60, 0, C_DIM);
+    {
+        const int ty = OY + (BAR_H - tg_ui_line_height(ui, TG_FONT_BODY)) / 2;
+        int x = OX + 40;
+        x += tg_ui_text(ui, TG_FONT_TITLE, x, OY + (BAR_H - tg_ui_line_height(ui, TG_FONT_TITLE)) / 2, "OPENOFDM", C_WHITE) + 40;
+        snprintf(s, sizeof s, "%s", ofdm_ch_label(v->saved_freq));
+        x += tg_ui_text(ui, TG_FONT_BODY, x, ty, s, C_WHITE) + 40;
+        x += tg_ui_text(ui, TG_FONT_BODY, x, ty, strcmp(v->band, "wide") == 0 ? "Wide" : strcmp(v->band, "narrow") == 0 ? "540p60 Narrow" : "Auto", C_WHITE) + 40;
+        snprintf(s, sizeof s, "Gain %d dB", v->gain);
+        tg_ui_text(ui, TG_FONT_BODY, x, ty, s, C_WHITE);
+    }
+#else
     tg_ui_rect(ui, 0, 0, TG_UI_W, TG_UI_H, 0, 0xff000000u);
 
     /* status bar */
@@ -214,21 +261,22 @@ static void draw(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH]) {
     tg_ui_rect(ui, PAN_X, BAR_H, 2, TG_UI_H - BAR_H, 0, C_RULE);
     tg_ui_rect(ui, PAN_X + PAN_W - 2, BAR_H, 2, TG_UI_H - BAR_H, 0, C_RULE);
     tg_ui_rect(ui, PAN_X + SIDE_W, BAR_H + 30, 2, TG_UI_H - BAR_H - 60, 0, C_DIM);
+#endif
 
     /* sidebar: the page in view is marked, the focused row filled */
     for (int k = 0; k < 3; k++) {
-        const int y = BAR_H + 40 + k * 96;
+        const int y = OY + BAR_H + 40 + k * 96;
         const int shown = (k == 0 && v->scanning) || (k > 0 && v->page == k - 1);
         if (v->focus == 0 && v->side == k) tg_ui_rect(ui, PAN_X + 2, y, SIDE_W - 2, 84, 0, C_SEL);
         if (shown) tg_ui_rect(ui, PAN_X + 2, y, 8, 84, 0, C_WHITE);
-        tg_ui_text(ui, TG_FONT_STRONG, PAN_X + 50, y + (84 - tg_ui_line_height(ui, TG_FONT_STRONG)) / 2, SIDE[k],
+        tg_ui_text(ui, TG_FONT_STRONG, PAN_X + SIDE_PAD, y + (84 - tg_ui_line_height(ui, TG_FONT_STRONG)) / 2, SIDE[k],
                    v->focus == 0 && v->side == k ? C_WHITE : C_GREY);
-        if (k > 0) tg_ui_text(ui, TG_FONT_STRONG, PAN_X + SIDE_W - 50, y + (84 - tg_ui_line_height(ui, TG_FONT_STRONG)) / 2,
+        if (k > 0) tg_ui_text(ui, TG_FONT_STRONG, PAN_X + SIDE_W - SIDE_PAD, y + (84 - tg_ui_line_height(ui, TG_FONT_STRONG)) / 2,
                               ">", C_GREY);
     }
 
     /* the page: progress bar and its line, then the grid */
-    const int pb_y = BAR_H + 70, pb_w = PAGE_W;
+    const int pb_y = OY + BAR_H + (CH_POPUP ? 50 : 70), pb_w = PAGE_W;
     tg_ui_rect(ui, PAGE_X, pb_y, pb_w, 28, 0, C_WHITE);
     const int fill = v->total ? pb_w * v->done / v->total : 0;
     if (fill > 0) tg_ui_rect(ui, PAGE_X, pb_y, fill, 28, 0, v->scanning ? C_DGREEN : C_GREEN);
@@ -238,7 +286,7 @@ static void draw(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH]) {
     for (int c = 0; c < PAGE_COLS[v->page]; c++)
         for (int r = 0; r < 4; r++) draw_cell(ui, v, rows, c, r);
 
-    tg_ui_text(ui, TG_FONT_SMALL, PAGE_X, TG_UI_H - 70,
+    tg_ui_text(ui, TG_FONT_SMALL, PAGE_X, OY + OH - 70,
                v->scanning ? "Scanning...   BACK  stop" : v->focus ? "OK  watch     BACK  menu" : "OK  select     BACK  close",
                C_GREY);
     tg_ui_present(ui);
@@ -273,6 +321,76 @@ static void grid_to_channel(view_t *v, int ch) {
                 if (ch_of_label(PAGE[p][c][r]) == ch) { v->page = p; v->focus = 1; v->col = c; v->row = r; return; }
 }
 
+/* Analog still has the video plane. Use a popup before opening the full-screen picker. */
+static int switch_from_analog(const char *dir, int interactive) {
+    int state = ofdm_analog_state(dir);
+    if (!state) return 1;
+    if (!interactive) {
+        tgc_log('W', "open_ofdm", "Direct launch skipped: radio unavailable");
+        return 0;
+    }
+    tg_ui *ui = tg_ui_open_popup("open_ofdm_switch");
+    if (!ui) return 0;
+    const char *error = "Cannot check Analog radio ownership";
+    if (state < 0) goto failed;
+    tg_ui_message(ui, "Switch from Analog to OpenOFDM?", "OK  stop Analog video and switch     BACK  keep Analog");
+    if (tg_ui_present(ui) < 0) goto cancel;
+    for (;;) {
+        int k = tg_ui_key(ui, -1);
+        if (k == TG_UI_BACK || k == TG_UI_EXIT) goto cancel;
+        if (k == TG_UI_OK) break;
+    }
+
+    state = ofdm_analog_state(dir);
+    if (state < 0) goto failed;
+    if (!state) { tg_ui_close(ui); return 1; }
+
+    /* Same request as Analog's Select Aircraft hook. Its worker owns the
+     * mode change, child shutdown and return to stock radio firmware. */
+    char leave[TGC_PATH_MAX];
+    tgc_join(leave, sizeof leave, dir, TG_OPEN_OFDM_ANALOG_LEAVE);
+    if (tgc_write_str(leave, "1\n") < 0) {
+        error = "Could not ask Analog to stop";
+        goto failed;
+    }
+    tgc_log('I', "open_ofdm", "Asked Analog to release the radio");
+    tg_ui_message(ui, "Switching to OpenOFDM...", "Waiting for Analog to stop. BACK closes OpenOFDM.");
+    tg_ui_present(ui);
+    const int64_t end = tgc_mono_ms() + TG_OPEN_OFDM_ANALOG_WAIT_MS;
+    while ((state = ofdm_analog_state(dir)) > 0) {
+        if (tgc_mono_ms() >= end) {
+            error = "Analog did not release the radio in time";
+            goto failed;
+        }
+        int k = tg_ui_key(ui, TG_OPEN_OFDM_ANALOG_POLL_MS);
+        if (k == TG_UI_BACK || k == TG_UI_EXIT) goto cancel;
+    }
+    if (state < 0) goto failed;
+    tg_ui_close(ui);
+    return 1;
+
+failed:
+    tgc_log('W', "open_ofdm", "%s", error);
+    tg_ui_message(ui, error, "Select a DJI aircraft, wait for O4, then try OpenOFDM again.");
+    tg_ui_present(ui);
+    tg_ui_key(ui, TG_OPEN_OFDM_ANALOG_NOTICE_MS);
+cancel:
+    tg_ui_close(ui);
+    return 0;
+}
+
+/* Analog may have started while the picker was open. */
+static int radio_free(const char *dir, tg_ui *ui) {
+    if (!ofdm_analog_state(dir)) return 1;
+    tgc_log('W', "open_ofdm", "Radio unavailable");
+    if (ui) {
+        tg_ui_message(ui, "Radio busy", "Reopen OpenOFDM to switch from Analog.");
+        tg_ui_present(ui);
+        tg_ui_key(ui, TG_OPEN_OFDM_ANALOG_NOTICE_MS);
+    }
+    return 0;
+}
+
 /* The scan in a child; its results file grows a line a channel (open_ofdm_view scan writes <out>.tmp as it goes).
  * Returns the channel to open right away, -1: none. */
 static int do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *scan_path) {
@@ -282,8 +400,8 @@ static int do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *scan
     unlink(tmp);
     pid_t pid = fork();
     if (pid == 0) {
-        const char *bin = TG_PATH_CURRENT "/mods/open_ofdm/bin/open_ofdm_view";
-        execl(bin, "open_ofdm_view", "scan", "--gain", gain_s, "--out", scan_path, (char *)NULL);
+        char bin[256];
+        execl(ofdm_view_bin(bin, sizeof bin), "open_ofdm_view", "scan", "--gain", gain_s, "--out", scan_path, (char *)NULL);
         _exit(127);
     }
     if (pid < 0) { snprintf(v->status, sizeof v->status, "Scan failed to start"); return -1; }
@@ -325,6 +443,89 @@ static int do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *scan
     return best;
 }
 
+
+/* ---- DJI's camera view (Real View, view/camera_view.h) ---- */
+#define CAM_CLOSE_MS 12000              /* closed (0.5 s), settled (1.5 s) and the viewer back (some 0.2 s), with room */
+#define OPEN_TRIES   6                  /* the list's screen: DJI's liveview keeps the video plane for a while after the view */
+
+static const char *run_file(char *out, size_t n, const char *name) {
+    const char *d = getenv("TG_RUN_DIR");
+    snprintf(out, n, "%s/%s", d && *d ? d : "/tmp", name);
+    return out;
+}
+
+/* A viewer holds its run lock. Looked at shared, as entry.c does, so that a look of entry.c's is not taken for one */
+static int viewer_runs(void) {
+    char lock[300];
+    const int fd = open(run_file(lock, sizeof lock, "view.lock"), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    const int free_ = flock(fd, LOCK_SH | LOCK_NB) == 0;
+    close(fd);
+    return !free_;
+}
+
+/* A message for some seconds, where a screen can be had: a popup, else nothing but the log */
+static void tell_user(const char *title, const char *text) {
+    tgc_log('W', "open_ofdm_channels", "%s: %s", title, text);
+    tg_ui *ui = tg_ui_open_popup("open_ofdm_notice");
+    if (!ui) return;
+    tg_ui_message(ui, title, text);
+    tg_ui_present(ui);
+    tg_ui_key(ui, TG_OPEN_OFDM_ANALOG_NOTICE_MS);
+    tg_ui_close(ui);
+}
+
+/* OpenOFDM picked in the menu while DJI's camera view is open: the view has the video plane. It is closed first (the
+ * UI's side does it, see_through.c), and the list waits until it is closed and settled. A viewer that gave the screen
+ * up for the view comes back by itself then: that is OpenOFDM opened, the list is not needed. Returns 1: go on to the
+ * list; 0: done (OpenOFDM's picture is in front, or it could not be done and the pilot was told) */
+static int camera_view_first(void) {
+    char want_p[300], away_p[300], close_p[300];
+    run_file(want_p, sizeof want_p, CAMVIEW_FILE);
+    run_file(away_p, sizeof away_p, CAMVIEW_ACK);
+    run_file(close_p, sizeof close_p, CAMVIEW_CLOSE);
+    int viewer = viewer_runs(), want = cv_read(want_p), away = cv_read(away_p);
+    if (cv_settled(want, away, viewer)) {
+        if (!viewer) return 1;
+        /* (as before this, the list cannot show over a viewer: its plane) */
+        tgc_log('I', "open_ofdm_channels", "OpenOFDM runs already: its picture stays in front");
+        return 0;
+    }
+    if (want > 0) {
+        if (cv_write(close_p, 1) < 0) {
+            tell_user("DJI's camera view is open", "Double tap to close it, then open OpenOFDM again.");
+            return 0;
+        }
+        tgc_log('I', "open_ofdm_channels", "DJI's camera view is open: asked to close it first");
+    }
+    const int64_t t0 = tgc_mono_ms();
+    for (;;) {
+        usleep(100 * 1000);
+        viewer = viewer_runs(); want = cv_read(want_p); away = cv_read(away_p);
+        if (cv_settled(want, away, viewer)) break;
+        if (tgc_mono_ms() - t0 > CAM_CLOSE_MS) {
+            unlink(close_p);
+            tell_user(want ? "DJI's camera view did not close" : "OpenOFDM did not come back",
+                      "Double tap to close the camera view, then open OpenOFDM again.");
+            return 0;
+        }
+    }
+    tgc_log('I', "open_ofdm_channels", "DJI's camera view is closed after %.1f s%s", (tgc_mono_ms() - t0) / 1000.0,
+            viewer ? ": OpenOFDM's picture is back" : ", the list opens");
+    return !viewer;
+}
+
+/* The list's screen. The video plane may still be DJI's for a moment after its camera view or liveview: tried again,
+ * and if it stays taken the pilot is told, never left without a word */
+static tg_ui *open_list(void) {
+    for (int i = 0; i < OPEN_TRIES; i++) {
+        tg_ui *ui = CH_POPUP ? tg_ui_open_popup("open_ofdm_channels") : tg_ui_open("open_ofdm_channels");
+        if (ui) return ui;
+        if (i + 1 < OPEN_TRIES) usleep(1000 * 1000);
+    }
+    tell_user("OpenOFDM cannot open", "The video plane is taken (DJI's camera view or live view). Try again in a moment.");
+    return NULL;
+}
 
 /* ---- the test plan (testplan.h): "Next test" and "Restart tests" on the mod's page ---- */
 #define TP_FILE      "testplan.txt"
@@ -514,6 +715,9 @@ static int tp_step(const char *data_dir, const char *run_dir, int restart) {
 int main(int argc, char **argv) {
     int straight = argc > 1 && !strcmp(argv[1], "--last");     /* the last channel, without the list */
     const int next_test = argc > 1 && !strcmp(argv[1], "--next-test"), restart_tests = argc > 1 && !strcmp(argv[1], "--restart-tests");
+    char analog_dir[TGC_PATH_MAX];
+    tgc_path(analog_dir, sizeof analog_dir, TG_PATH_ANALOG_DIR);
+    if (!switch_from_analog(analog_dir, !straight && !next_test && !restart_tests)) return 0;
     const char *data_dir = getenv("TG_DATA_DIR");
     const char *cfg_file = getenv("TG_CONFIG_FILE");
     char conf_path[256] = "", scan_path[256] = "";
@@ -549,7 +753,8 @@ int main(int argc, char **argv) {
     v.side = v.page + 1;
 
     int launch = straight ? last : -1;
-    tg_ui *ui = launch >= 0 ? NULL : tg_ui_open("open_ofdm_channels");
+    if (launch < 0 && !camera_view_first()) return 0;
+    tg_ui *ui = launch >= 0 ? NULL : open_list();
     if (launch < 0) {
         if (!ui) return 1;
         tg_ui_key_sounds(ui);
@@ -563,8 +768,9 @@ int main(int argc, char **argv) {
             else if (k == TG_UI_DOWN && v.side < 2) v.side++;
             else if (k == TG_UI_BACK) break;
             else if (k == TG_UI_OK || k == TG_UI_RIGHT) {
-                if (v.side == 0) { if (k == TG_UI_OK) launch = do_scan(ui, &v, rows, scan_path); }
-                else { v.page = v.side - 1; grid_enter(&v); }
+                if (v.side == 0) {
+                    if (k == TG_UI_OK && radio_free(analog_dir, ui)) launch = do_scan(ui, &v, rows, scan_path);
+                } else { v.page = v.side - 1; grid_enter(&v); }
             }
             if (v.side > 0) v.page = v.side - 1;      /* the band under the cursor is shown */
         } else {
@@ -576,6 +782,7 @@ int main(int argc, char **argv) {
             else if (k == TG_UI_OK) { launch = ch_of_label(PAGE[v.page][v.col][v.row]); if (launch >= 0) break; }
         }
     }
+    if (launch >= 0 && !radio_free(analog_dir, ui)) launch = -1;
     if (ui) tg_ui_close(ui);
 
     if (launch < 0) return 0;
@@ -589,7 +796,7 @@ int main(int argc, char **argv) {
     snprintf(gain_s, sizeof gain_s, "%d", gain);
     snprintf(osd_s, sizeof osd_s, "%d", osd);
 
-    const char *bin = TG_PATH_CURRENT "/mods/open_ofdm/bin/open_ofdm_view";
-    execl(bin, "open_ofdm_view", "-f", freq_s, "--band", band, "--gain", gain_s, "--osd", osd_s, (char *)NULL);
+    char bin[256];
+    execl(ofdm_view_bin(bin, sizeof bin), "open_ofdm_view", "-f", freq_s, "--band", band, "--gain", gain_s, "--osd", osd_s, (char *)NULL);
     return 1;
 }

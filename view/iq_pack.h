@@ -10,8 +10,8 @@
  *   IQP_FMT_PHASE8  the angle atan2(Q, I) in 1/256 turn, looked up from the top 6 + 6 bits
  *                   of I and Q. The receiver's discriminator is a byte subtraction
  *                   (fm_cvbs_process_phase8).
- *   IQP_FMT_IQ44    the top 4 + 4 bits of I and Q, no table on the sender; the receiver
- *                   turns them into phase bytes with a 256-entry table.
+ *   IQP_FMT_IQ44    the top 4 + 4 bits of I and Q; the receiver turns them into phase bytes
+ *                   with a 256-entry table. Only in old recordings: the hook no longer sends it.
  *
  * "Top bits" means bits [shift+5 : shift] (or [shift+3 : shift]) of the 16-bit sample,
  * with the shift picked from the signal level once per frame. Truncation (no rounding,
@@ -28,7 +28,14 @@
 
 #ifndef IQP_NO_STDINT   /* -nostdinc builds typedef the uintN_t names themselves */
 #include <stdint.h>
+#include "../gen/tg_open_ofdm_contract.h"
+#include "board.h"
 #endif
+
+/* What the hook answers a ping with: which requests it knows. 0: those before the fields in a stream request (headband.h),
+ * which it would take for a frame count. 1: answers whose iqp_stats ends before `lat`. A reader that finds another number
+ * has the radio loaded anew */
+#define IQP_PROTO        3u
 
 #define IQP_MAGIC        0x31505149u   /* "IQP1" little-endian: start of every frame */
 #define IQP_FMT_PHASE8   1u
@@ -40,6 +47,10 @@
 #define IQP_FMT_IQ44_27M 7u   /* OpenOFDM wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 4+4-bit I/Q */
 #define IQP_FMT_IQ88_27M 8u   /* OpenOFDM wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 8+8-bit I/Q */
 #define IQP_FMT_IQ66_27M 9u   /* OpenOFDM wideband: 27.00 MS/s (native RXDFE or CP-resampled) 6+6-bit packed I/Q */
+#define IQP_FMT_IQ8_MRC4 11u  /* four antennas combined on CP: 16-byte prelude (4 x uint32 ant_p), then [I Q] int8 a sample: the goggles filter it and take the phase */
+#define IQP_IQ8_MRC4_PRELUDE 16u
+#define IQP_IQ8_MRC4_UP(w)   ((w) >> 24)          /* in the prelude's first word: the samples are this many bits finer, 0 .. 3 */
+#define IQP_IQ8_MRC4_POWER(w) ((w) & 0xffffffu)   /* in each of its words; the top bytes of the second and third: headband.h */
 #define IQP_FMT_PAIR55   10u  /* OpenOFDM wideband: two sums of the four antennas, 30.72 MS/s, 5+5 bits each: ofdm_pair.h */
 #define IQP_FMT_MASK     0x0fu
 #define IQP_FMT_ANT(f)   (((f) >> 4) & 3u)   /* in a frame header's fmt: which antenna, with ant mask 0x0f */
@@ -68,7 +79,8 @@ struct iqp_frame_hdr {
 
 /* ---- Hook commands for the packed stream (binary USB protocol of s2_ap_hook.c) ----
  *
- * CMD_IQ_STREAM_PACKED  a0 = frames (0 = 256), a1 = antenna mask (0 = 0x04),
+ * CMD_IQ_STREAM_PACKED  a0 = frames (0 = 256), a1 = antenna mask (0 = 0x04); from bit 16 and bit 8 on the
+ *                            picture's fields, for the headband's antennas (headband.h),
  *                       a2 = samples per frame (0 = 32752; header + payload is rounded down
  *                            to a multiple of 1024 bytes so every frame is whole USB packets),
  *                       a3 = IQP_F_* flags
@@ -94,8 +106,28 @@ struct iqp_frame_hdr {
 #define IQP_F_SLOWBUF   0x0010u   /* with IQP_F_CACHED: keep the frame buffer in uncached RAM (A/B test) */
 #define IQP_F_HOLD      0x0020u   /* hold the stock O4 search while the ring is armed: no receiver pauses
                                      (Goggles 3 only). Any tune, bw or restore command releases it. */
+/* Goggles N3, the DSP as the front end (hook/fe27_run.h): IQP_FMT_IQ66_27M, not IQ44_27M. Every bit is taken (0x0040 is
+ * IQP_F_COMBINE, below): it shares IQP_F_IQ44's, which the view never sets and the hook reads only without IQP_F_OFDM30 */
+#define IQP_F_FE66      IQP_F_IQ44
 #define IQP_F_FOUR      0x0080u   /* with ant mask 0x0f: all four antennas at once (the dump engine's 8-bit I/Q for a mask of
                                      three or four), IQP_FMT_IQ8X4, combined by the goggles */
+#define IQP_F_FAST_GAIN 0x01000000u /* (the analog mod's 0x100000 is IQP_F_OFDM20 here; OpenOFDM never sets it) */
+                                  /* with IQP_F_HOLD: the hook follows the level itself (fastgain.h). Each frame's `shift`
+                                     is then its samples' gain in dB + IQP_GAIN_ZERO, or 0 while the hook leaves the gain alone */
+#define IQP_F_CP_OFFLOAD 0x02000000u /* (the analog mod's 0x200000 is IQP_F_OFDM30 here; OpenOFDM never sets it) */
+                                  /* with IQP_F_FOUR: Sparrow2's CP core combines the four antennas and sends IQP_FMT_IQ8_MRC4, in frames of
+                                     IQP_SMALL_BYTES without a closing packet, so that they come to lie in a transfer that goes on: header,
+                                     prelude, IQP_SMALL_N samples, 28 bytes, then a word that is never 0 and arrives last. Requests are
+                                     for multiples of IQP_SMALL_URB / IQP_SMALL_BYTES frames. Status 0: CP does not answer;
+                                     no samples but a format: every sample came twice (Goggles N3), another start may be clean */
+#define IQP_SMALL_BYTES 4096u
+#define IQP_SMALL_N     2016u
+#define IQP_SMALL_URB   32768u
+#define CMD_N3_GAIN 45u         /* Goggles N3: a0 = the shared gain in dB, kept and set at once */
+#define CMD_N3_GAIN4 46u        /* N3 test: a0..a3 = per-antenna gain-table indices */
+#define IQP_GAIN_ZERO   100
+#define IQP_GAIN_LEAST  16        /* below: a packing shift, from a hook of before this flag that is still in the radio.
+                                     The lowest gain is about 34 */
 #define IQP_F_BW(code)      (((uint32_t)(code) & 15u) << 8)    /* set this bw code first (0 = keep) */
 #define IQP_F_STRIDE(words) (((uint32_t)(words) & 15u) << 12)  /* ring words per sample (0 = 2, as at bw=4) */
 #define IQP_F_RING_MS(ms)   (((uint32_t)(ms) & 15u) << 16)     /* ring length in 1 ms subframes of 122880 bytes
@@ -103,6 +135,8 @@ struct iqp_frame_hdr {
 #define IQP_F_OFDM20         0x00100000u   /* OpenOFDM 20.48 MS/s 3:2 decimated IQ44 at bw=5 (stride=3 words/sample) */
 #define IQP_F_OFDM30         0x00200000u   /* OpenOFDM 30.72 MS/s direct IQ44 at bw=5 tap=1 (stride=2 words/sample) */
 #define IQP_F_OFDM27_CP      0x00400000u   /* OpenOFDM 27.00 MS/s CP-offloaded polyphase IQ66 at bw=5 */
+#define IQP_F_DOUBT(a)      (0x80000000u | (((uint32_t)(a) & 3u) << 26))   /* N3: antenna a counts 12 dB less in the
+                                                                                 choice (it decoded worse, view.c n3_doubt) */
 #define IQP_F_ANT_SLOW      0x00800000u   /* OFDM 4-antenna switched diversity: long dwell + 3 dB hysteresis */
 #define IQP_F_MRC_FAST      0x01000000u   /* with the four antennas combined: new weights every radio frame, not every 2nd */
 #define IQP_F_WIDE_RF       0x10000000u   /* RX-only wideband unlock at bw=5 (RFIC LPF 33 MHz + RXDFE ChFIR bypass) */
@@ -111,10 +145,12 @@ struct iqp_frame_hdr {
 
 #define IQP_STATUS(n, fmt, resumed) ((uint32_t)(n) | ((uint32_t)(fmt) << 16) | ((uint32_t)(resumed) << 24))
 #define IQP_STATUS_HW27_BIT     (1u << 25)
+#define IQP_STATUS_MRC_BIT      (1u << 26)   /* the four antennas combined (N3: IQP_FMT_IQ44_30M) */
 #define IQP_STATUS_N(st)        ((st) & 0xffffu)
 #define IQP_STATUS_FMT(st)      (((st) >> 16) & 0xffu)
 #define IQP_STATUS_RESUMED(st)  (((st) >> 24) & 1u)
 #define IQP_STATUS_HW27(st)     (((st) >> 25) & 1u)
+#define IQP_STATUS_MRC(st)      (((st) >> 26) & 1u)
 
 #define IQP_STATS_MAGIC 0x53505149u   /* "IQPS" */
 struct iqp_stats {
@@ -123,7 +159,8 @@ struct iqp_stats {
     uint32_t samples;
     uint32_t lost;              /* samples skipped because the ring overran the reader */
     uint32_t ticks;             /* RTOS ticks from start to end */
-    uint32_t pack_cycles_lo;    /* core cycles spent in the packer (0 if the cycle counter is stuck) */
+    uint32_t pack_cycles_lo;    /* core cycles spent in the packer (0 if the cycle counter is stuck); for the CP stream
+                                   with its wait for a frame's second half, so no measure of the load there */
     uint32_t pack_cycles_hi;
     uint32_t cycles_per_tick;   /* core cycles in one RTOS tick */
     uint32_t ccr;               /* SCB CCR: bit 16 = D-cache enabled */
@@ -135,6 +172,16 @@ struct iqp_stats {
     uint32_t ant_pwr[4];        /* last read RXDFE_POWER(0..3) & 0xffffff */
     uint32_t cp_cycles_lo;      /* core cycles spent inside Sparrow2 CP offload */
     uint32_t cp_cycles_hi;
+    uint32_t lat[4];            /* a sent frame's last sample, written how long before its sending ended, in core cycles: sum, most,
+                                   least, count. The radio's own delay, from the ring to USB (CP stream only) */
+#if TG_CP_LAYOUT == 2            /* the Goggles N3's hook */
+    uint32_t cp_most;           /* the CP's cycles for its longest piece since the last report */
+    uint32_t align;             /* bit 0: every sample twice, then 4 bits each: the delay modes of the four antennas */
+    uint32_t gain_again;        /* times the radio chip had lost the gain we set */
+    uint32_t mrc_w;             /* N3: low 4 bits are the AP MRC per-antenna clipping mask (early >= 6.25% or muted) */
+    int32_t  iqs[21];           /* each antenna's sum I, Q, I^2 - Q^2, I*Q, I^2 + Q^2 (4 words each), the records: its
+                                   I/Q balance and DC, from the combination's blocks since the last report (0: none) */
+#endif
 };
 
 #define IQP_PROBE_MAGIC 0x52505149u   /* "IQPR" */
@@ -222,15 +269,19 @@ static inline void iqp_build_iq44_lut(uint8_t lut[256])
  * shift is kept while the level stays in a 3:1 window around the target. */
 static inline uint32_t iqp_pick_shift(uint32_t fmt, uint32_t peak, uint32_t cur)
 {
-    /* IQ44 OFDM ~14 steps, IQ66 targets ~26 steps (range [-32..31]), IQ88 targets ~85 steps. */
+    /* IQ66 targets ~26 steps (range [-32..31]), IQ88 targets ~85 steps. IQ44 OFDM: the peak (every 16th sample's
+     * max(|I|,|Q|), about 3.4 sigma) in 6..14 steps, sigma 1.8..4.1: a 4-bit quantizer with saturation is best at
+     * sigma ~3 (SQNR ~19.4 dB) and above 15.5 dB in that range. The old 9.5..23.75 (peak ~14, sigma 4.1 at the target,
+     * up to 7) clipped: 16 dB at the target, 9 dB at its top, the N3's EVM floor of -14..-17 dB (2026-12-20) */
     const int ofdm88 = (fmt == IQP_FMT_IQ88_27M);
     const int ofdm66 = (fmt == IQP_FMT_IQ66_27M);
     const int ofdm44 = (fmt == IQP_FMT_IQ44_20M || fmt == IQP_FMT_IQ44_30M || fmt == IQP_FMT_IQ44_27M);
-    const uint32_t hi  = ofdm88 ? 105u : ofdm66 ? 44u : ofdm44 ? 19u : (fmt == IQP_FMT_IQ44) ? 6u : 40u;
+    /* (the Goggles 3 keeps the target it flew with: 19, hysteresis hi/4; OFDM_N3 board.h) */
+    const uint32_t hi  = ofdm88 ? 105u : ofdm66 ? 44u : ofdm44 ? (OFDM_N3 ? 12u : 19u) : (fmt == IQP_FMT_IQ44) ? 6u : 40u;
     const uint32_t lo  = ofdm88 ? 42u  : ofdm66 ? 18u : ofdm44 ? hi / 2u : hi / 3u;
     const uint32_t max = ofdm88 ? IQP_SHIFT_MAX_IQ88 : ofdm66 ? IQP_SHIFT_MAX_IQ66
                        : (fmt == IQP_FMT_IQ44 || ofdm44) ? IQP_SHIFT_MAX_IQ44 : IQP_SHIFT_MAX_PHASE8;
-    const uint32_t hi_hyst = hi + (ofdm88 ? hi / 6u : hi / 4u);
+    const uint32_t hi_hyst = hi + (ofdm88 ? hi / 6u : (ofdm44 && OFDM_N3) ? 2u : hi / 4u);
     const uint32_t min_s = ofdm66 ? 2u : 0u;
     if (cur >= min_s && cur <= max) {
         const uint32_t v = peak >> cur;

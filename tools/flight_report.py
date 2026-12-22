@@ -16,7 +16,13 @@ import statistics
 
 NUM = r'(-?\d+(?:\.\d+)?)'
 LINE = re.compile(r'open_ofdm(?: \(s2\))?: (\d+)MHz ')
-PICTURES = 120                     # in two seconds
+PICTURES = 120                     # in two seconds at 60 pictures a second: lines without a mode
+
+
+def pictures(mode):
+    """Pictures in two seconds of a mode: 120 at 720p60, 180 at 540p90, 60 at 1080p30."""
+    m = re.search(r'p(\d+)$', mode or '')
+    return 2 * int(m[1]) if m and 0 < int(m[1]) <= 240 else PICTURES
 
 
 def value(line, key):
@@ -30,6 +36,8 @@ def read_line(line):
         return None
     d = {k: value(line, k) for k in ('evm', 'shown', 'drop', 'locked', 'n', 'odd', 'lost', 'skips', 'resets', 'pwr', 'ng', 'ovr', 'rlost', 'qdrop', 'rdrop')}
     d['freq'] = int(m[1])
+    mode = re.search(r' mode=(\S+)', line)
+    d['pictures'] = pictures(mode[1] if mode else None)
     dsp = 'engine=dsp' in line
     ants = value(line, 'ants')
     rx = re.search(r' rx=(\S+)', line)
@@ -164,7 +172,7 @@ def row(ds, at):
     odd = [d['odd'] for d in ds if d['odd'] is not None]
     kept, cut = total(ds, 'keptpic'), total(ds, 'lostpic')
     return (ds[0]['engine'], '%d' % at, '%d' % (2 * len(ds)),
-            show(100 * (total(ds, 'd_shown') or 0) / (PICTURES * len(ds))), show(total(ds, 'd_drop'), '%d'),
+            show(100 * (total(ds, 'd_shown') or 0) / sum(d['pictures'] for d in ds)), show(total(ds, 'd_drop'), '%d'),
             show(statistics.median(d['evm'] for d in ds)), show(power_mean(ds)),
             show(statistics.median(p90) if p90 else None), show(max(worst) if worst else None),
             show(weighed(ds, 'b16')), show(weighed(ds, 'b13')), show(statistics.mean(odd) if odd else None, '%.2f'),

@@ -332,6 +332,7 @@ static inline void pic_job_rows(pic_job_t *j, int helper) {
 
 static void *pic_helper_fn(void *arg) {
     pic_job_t *j = (pic_job_t *)arg;
+    pthread_setname_np(pthread_self(), "oo_pichelp");
     unsigned seen = 0;
     pthread_mutex_lock(&j->mu);
     for (;;) {

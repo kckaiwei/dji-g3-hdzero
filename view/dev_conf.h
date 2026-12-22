@@ -13,12 +13,16 @@
 #include <string.h>
 
 #define OFDM_DEV_FILE "dev.conf"
-#define OFDM_DEV_PATH "/data/tinkerglass/data/open_ofdm/" OFDM_DEV_FILE     /* TG_PATH_DATA "/open_ofdm/" */
+#if defined(TG_PATH_DATA)
+#define OFDM_DEV_PATH TG_PATH_DATA "/open_ofdm/" OFDM_DEV_FILE
+#else                                   /* the host's tests */
+#define OFDM_DEV_PATH "open_ofdm/" OFDM_DEV_FILE
+#endif
 
 /* Keys that only dev.conf sets: a value of them left in the menu's file from an older version counts for nothing */
 static const char *const OFDM_DEV_KEYS[] = {
-    "rx_log", "pair", "ant_fast", "look_short", "c2d", "panel_rows", "direct", "gain", "weights",
-    "follow", "follow_fast", "steady", "follow_fix", "hide", "conceal", "rec_switch", "lost", "testmode", NULL
+    "rx_log", "pair", "ant_fast", "look_short", "c2d", "panel_rows", "panel_90", "direct", "gain", "weights",
+    "follow", "follow_fast", "steady", "follow_fix", "hide", "conceal", "rec_switch", "lost", "testmode", "watch_storm", "fly_keep", "soft_reacq", "carrier_marks", "agc_max", "lo_offset", "hide_odd", NULL
 };
 
 static inline int ofdm_dev_key(const char *key) {

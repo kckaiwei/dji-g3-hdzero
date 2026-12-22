@@ -20,7 +20,8 @@
 enum {
     OFDM_CONCEAL_SIGNS,         /* OFDM_DOUBT_SIGN of single cells (ofdm_frontend_set_doubt 2) */
     OFDM_CONCEAL_GRADED,        /* OFDM_GRADE_* (3) */
-    OFDM_CONCEAL_SYMBOLS        /* OFDM_SYMBOL_*: how badly the whole symbol was received (ofdm_dsp_set_doubt 4) */
+    OFDM_CONCEAL_SYMBOLS,       /* OFDM_SYMBOL_*: how badly the whole symbol was received (ofdm_dsp_set_doubt 4) */
+    OFDM_CONCEAL_CELLS          /* OFDM_SYMBOL_* and the slicer's OFDM_DOUBT_CELL of single cells (ofdm_dsp_set_doubt 5) */
 };
 
 typedef struct {
@@ -40,6 +41,7 @@ typedef struct {
     uint8_t  *row_age;          /* of each row: pictures in a row it was shown whole from the one before */
     uint32_t  rows;             /* atomic: rows shown whole from the picture before since the start */
     int       whole_rows;       /* 1: rows with many doubts whole from the picture before; set before ofdm_conceal_begin */
+    int       odd_rows;         /* 1: a row's impossibly coded blocks raise the doubt of all its blocks (OC_ODD_AT) */
 } ofdm_conceal_t;
 
 int  ofdm_conceal_init(ofdm_conceal_t *c);                      /* < 0: no memory */

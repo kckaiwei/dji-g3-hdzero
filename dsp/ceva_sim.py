@@ -196,6 +196,10 @@ class CevaSim:
         self.check_vps0 = check_vps0
         self.call_hooks: dict[int, Callable[["CevaSim"], None]] = dict(call_hooks or {})
         self.cpm: dict[int, int] = dict(cpm_regs or {})
+        # ddma_emulate: a write of CPM 0x24 moves the bytes at once (external addresses share self.mem; the busy bit
+        # stays 0), and each transfer is listed in self.ddma_log as (ctl, ext, int, nbytes)
+        self.ddma_emulate: bool = False
+        self.ddma_log: list[tuple[int, int, int, int]] = []
 
         # Byte-addressed sparse memory (word-aligned helpers below)
         self.mem: dict[int, int] = {}
@@ -254,6 +258,15 @@ class CevaSim:
             | (self.read_u8(a + 2) << 16)
             | (self.read_u8(a + 3) << 24)
         )
+
+    def _ddma(self, ctl: int) -> None:
+        ext, intl, n = self.cpm.get(0x1C, 0), self.cpm.get(0x20, 0), ctl & 0xFFFFF
+        self.ddma_log.append((ctl & 0xFFF00000, ext, intl, n))
+        if n == 0 or (n & 15) or (ext & 15) or (intl & 15):
+            raise SimError(f"DDMA: length or address not a multiple of 16 (ext {ext:#x} int {intl:#x} n {n})")
+        src, dst = (intl, ext) if (ctl >> 28) == 0x5 else (ext, intl)
+        for k in range(n):
+            self.write_u8(dst + k, self.read_u8(src + k))
 
     def write_u32(self, addr: int, val: int) -> None:
         a = addr & M32
@@ -1004,6 +1017,8 @@ class CevaSim:
                 self._check_read(f"sc{src}", pc, "generic")
                 self._check_read(f"sc{ptr}", pc, "generic")
                 self.cpm[self.sc[ptr]] = self.sc[src]
+                if self.ddma_emulate and self.sc[ptr] == 0x24:
+                    self._ddma(self.sc[src])
                 return i + 2
             if v_np == 0xB3B8:
                 dst = (((w1 >> 8) & 1) << 3) | (w1 & 7)

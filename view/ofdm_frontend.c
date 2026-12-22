@@ -12,6 +12,7 @@
 #include "ofdm_pair.h"
 #include "ofdm_tables.h"
 #include <math.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1008,7 +1009,11 @@ struct ofdm_frontend {
     vtx_mode_t  vtx_mode;
     pic_start_t picture;
     unsigned    cycle;
-    int         fly, frame_syms, frame_bad, frame_noise;
+    int         fly, frame_syms, frame_bad, frame_noise, frame_skips;
+    /* what the log tells of the pictures (ofdm_frontend_diag): why frames were given up, how many symbols of a delivered
+     * picture took no cells (a misjudged one shifts every cell after it), and the channel's size around DC */
+    struct { uint32_t d_bad, d_struct, d_overlap, d_told, d_lock, ok, ok_noisy; uint32_t skips[16]; float dc_at;
+             float prof_sum[17]; uint32_t prof_n; } dg;
     int         away;                        /* symbols in a row up to this one whose pilots did not agree */
     uint64_t    told_packets;
 
@@ -1039,6 +1044,7 @@ struct ofdm_frontend {
 
     uint64_t   frames, dropped, held;
     uint64_t   track_us, rot_us, eq_us, wait_us;
+    uint64_t   fit_us;                  /* of eq_us: the channel fits (only the equalizer thread writes it) */
     double     evm_acc;
     link_evm_t evm_seen;
     float      signal;
@@ -1107,7 +1113,7 @@ static void fe_fresh_symbols(ofdm_frontend_t *fe) {
 }
 
 static void fe_eq_reset(ofdm_frontend_t *fe, int is_lock, int is_moved, uint32_t move_n) {
-    if (!is_lock && fe->in_frame) fe->dropped++;
+    if (!is_lock && fe->in_frame) { fe->dropped++; fe->dg.d_lock++; }
     fe->in_frame = 0;
     fe->rows_emitted = 0;
     fe->away = 0;
@@ -1250,6 +1256,7 @@ static void fe_pin_core(int core) {
 
 static void *rot_thread(void *arg) {
     ofdm_frontend_t *fe = (ofdm_frontend_t *)arg;
+    pthread_setname_np(pthread_self(), "oo_rot");
     fe_pin_core(3);
     int need_wake_eq = 0;
     for (;;) {
@@ -1320,6 +1327,7 @@ static void *rot_thread(void *arg) {
 
 static void *eq_thread(void *arg) {
     ofdm_frontend_t *fe = (ofdm_frontend_t *)arg;
+    pthread_setname_np(pthread_self(), "oo_eq");
     fe_pin_core(2);
 #if defined(__linux__)
     {
@@ -1376,10 +1384,20 @@ static void *eq_thread(void *arg) {
     return NULL;
 }
 
-static void fe_unlock(ofdm_frontend_t *fe) {
+static void fe_transition_log(const ofdm_frontend_t *fe, const char *state, const char *reason,
+                              float coherence, float amp, double slope) {
+    fprintf(stderr, "open_ofdm: FE transition=%s t_us=%llu reason=%s bad=%d gone=%d coast=%d coh=%.2f amp=%.2f "
+                    "slope=%+.5f cf=%.0fHz d=%d conj=%d acq_pil=%.2f acq_hr=%.2f moves=%u sym=%llu frames=%llu\n",
+            state, (unsigned long long)fe_mono_us(), reason, fe->bad, fe->gone, fe->coast, coherence, amp, slope,
+            fe_carrier_hz(fe), fe->acq_d, fe->conj, fe->acq_pil, fe->acq_hole, fe->moves, (unsigned long long)fe->sym_in,
+            (unsigned long long)fe->frames);
+}
+
+static void fe_unlock(ofdm_frontend_t *fe, const char *reason, float coherence, float amp, double slope) {
     eq_reset(fe, 0, 0, 0);
     fe->locked = 0;
     fe->acq_from = fe->sym_t > 0.0 ? (uint64_t)fe->sym_t : 0u;
+    fe_transition_log(fe, "lost", reason, coherence, amp, slope);
 }
 
 /* ofdm.cp_start's sums of `syms` symbols of samples from `at` on: per place in the symbol period, every sample against
@@ -1657,6 +1675,7 @@ static int fe_acquire(ofdm_frontend_t *fe) {
 #endif
     fe->lock_moves = fe->moves;
     eq_reset(fe, 1, 0, 0);
+    fe_transition_log(fe, "acquired", "pilot-search", -1.0f, -1.0f, fe->cfo);
     return 1;
 }
 
@@ -2042,6 +2061,7 @@ static equalized_t fe_equalize_symbol(ofdm_frontend_t *fe, uint64_t s, const eq_
     const uint64_t came = s + (uint64_t)fe->look + 1u;      /* (symbols in the sums: whole blocks of the pilots' when fresh) */
     const int weigh = !fe->gain_ok || (came % (fe->doubt == 1 ? 8 : WEIGH_EVERY) == 0), fresh = weigh || (came % GAIN_EVERY == 0), first = !fe->gain_ok;
     fe->gain_ok = 1;
+    const uint64_t fit0 = fresh ? fe_mono_us() : 0u;
     if (fresh) {
         float late;
         const uint8_t lo = fe->chan_hi;
@@ -2082,6 +2102,14 @@ static equalized_t fe_equalize_symbol(ofdm_frontend_t *fe, uint64_t s, const eq_
         float p = 0.0f;
         for (int n = 0; n < 112; n++) p += fe->g_amp[n] * fe->g_amp[n];
         p /= 112.0f;
+        if (weigh) {        /* the channel's size at the 17 comb carriers around DC, against its mean: a notch shows */
+            const int c = (int)lroundf((dc + 444.0f) / 8.0f);
+            if (c >= 8 && c <= 103 && p > 0.0f) {
+                for (int i = -8; i <= 8; i++) fe->dg.prof_sum[i + 8] += fe->g_amp[c + i] * fe->g_amp[c + i] / p;
+                fe->dg.prof_n++;
+            }
+            fe->dg.dc_at = dc;
+        }
         fe->signal = fe->signal <= 0.0f ? p : fe->signal + (p - fe->signal) * (1.0f / 64.0f);
 
         float sa2 = 0.0f;
@@ -2150,6 +2178,7 @@ static equalized_t fe_equalize_symbol(ofdm_frontend_t *fe, uint64_t s, const eq_
         }
 #endif
         if (fe->doubt && weigh) fe_carrier_noise(fe, thr);
+        __atomic_fetch_add(&fe->fit_us, fe_mono_us() - fit0, __ATOMIC_RELAXED);
     }
 
     {
@@ -2224,6 +2253,7 @@ static equalized_t fe_equalize_symbol(ofdm_frontend_t *fe, uint64_t s, const eq_
 #if defined(__aarch64__)
     /* the doubts go by the error of the last symbol it was counted for: at most three ago */
     const float doubt = fe->doubt && fe->doubt_ev > 0.0f ? 1.678f * fe->doubt_ev : 0.0f;
+    const int graded = fe->doubt == 3;
 #endif
     float t_own = 0.67f * size * sqrtf(pw);
     for (int half = 0; half < 2; half++) {
@@ -2409,10 +2439,10 @@ static void fe_start_frame(ofdm_frontend_t *fe, uint64_t s, int picture) {
     if (!due) fe->rhythm = fits || moved;
     fe->fly = !due ? 0 : fe->away >= AWAY_SYMS ? fe->fly : fe->fly + 1;     /* (the tracker limits a fade) */
     fe->frame_sched = due;
-    fe->frame_syms = fe->frame_bad = fe->frame_noise = 0;
+    fe->frame_syms = fe->frame_bad = fe->frame_noise = fe->frame_skips = 0;
     fe->picture.run = 0;
     fe->picture.header = seen;
-    if (fe->in_frame) fe->dropped++;
+    if (fe->in_frame) { fe->dropped++; fe->dg.d_overlap++; }
     fe->in_frame = 1;
     fe->have_start = 1;
     fe->frame_start = start;
@@ -2597,7 +2627,7 @@ static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
 
     fe_start_frame(fe, s, picture);
     if (fe->in_frame && !fe->frame_sched && !vm_symbol(&fe->vtx_mode, (int)(s - fe->frame_start), picture, fe->seq_left > 0)) {
-        fe->in_frame = 0; fe->dropped++;
+        fe->in_frame = 0; fe->dropped++; fe->dg.d_struct++;
     }
 
     const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
@@ -2615,6 +2645,8 @@ static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
             if (fe->doubt) fe_doubts(fe, &e);     /* (else eq_pass2_f16 has done it) */
 #endif
             fe_take_cells(fe, ph);
+        } else if (s >= fe->frame_start + (uint64_t)fe->picture.from) {
+            fe->frame_skips++;
         }
 
         if (fe->on_row && !is_undecoded_mode(&fe->dl.osd) && !(fe->frame_sched && fe->away >= AWAY_SYMS)) {
@@ -2628,10 +2660,13 @@ static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
         if (fe->n_cells >= ofdm_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
             fe->in_frame = 0;
             if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
-                fe->dropped++;
+                fe->dropped++; fe->dg.d_bad++;
             } else {
                 __atomic_store_n(&fe->frames, fe->frames + 1u, __ATOMIC_RELAXED);
                 deliver = 1;
+                fe->dg.ok++;
+                if (5 * fe->frame_noise > fe->frame_syms) fe->dg.ok_noisy++;
+                fe->dg.skips[fe->frame_skips < 15 ? fe->frame_skips : 15]++;
             }
         }
     }
@@ -2640,7 +2675,7 @@ static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
         fe->told_packets = fe->dl.osd.packets;
         const ofdm_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
         if (tm && vm_told(&fe->vtx_mode, tm)) {
-            if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; }
+            if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; fe->dg.d_told++; }
             fe_mode_changed(fe);
             return;
         }
@@ -2807,13 +2842,16 @@ static void fe_track(ofdm_frontend_t *fe) {
                         eq_reset(fe, 0, 1, ++fe->moves);
                         continue;
                     }
-                    fe_unlock(fe);
+                    fe_unlock(fe, "window-move-budget", coherence, amp, g);
                     break;
                 }
                 if (pilots_ask) fe->have_ref = 0;
             }
         }
-        if (fe->coast ? fe->gone >= COAST_SYMS : fe->bad >= HOLD_SYMS) { fe_unlock(fe); break; }
+        if (fe->coast ? fe->gone >= COAST_SYMS : fe->bad >= HOLD_SYMS) {
+            fe_unlock(fe, fe->coast ? "coast-signal-absent" : "bad-pilots", coherence, amp, g);
+            break;
+        }
 
         /* the symbols are turned as if they came a little off, the reference follows them and the loop it */
         double home = -HOME_K / 256.0 * (double)__atomic_load_n(&fe->late_q8, __ATOMIC_RELAXED);
@@ -2876,7 +2914,7 @@ static void fe_track(ofdm_frontend_t *fe) {
         }
         if (fe->coast && fe->gone) fe->last_frame_sym++;      /* (the wait for a picture stands still meanwhile) */
         if (out > fe->last_frame_sym + NO_FRAME_SYM) {
-            fe_unlock(fe);
+            fe_unlock(fe, "no-frame-output", coherence, amp, g);
             break;
         }
     }
@@ -3228,6 +3266,40 @@ void ofdm_frontend_set_doubt(ofdm_frontend_t *fe, int on) {
     if (fe) __atomic_store_n(&fe->doubt, on, __ATOMIC_RELAXED);
 }
 
+/* One line of what the pictures looked like since the last call (then reset): given up by reason, delivered, delivered
+ * with a fifth or more of the symbols noisy, how many symbols of a delivered picture took no cells (a misjudged one
+ * shows as a count off its usual by one), and the channel power at the 17 comb carriers around DC in dB against its mean
+ * (a notch from a DC filter shows as a dip; "dc" is where DC lies, in carriers from the middle). */
+int ofdm_frontend_diag(ofdm_frontend_t *fe, char *out, size_t cap) {
+    int n = snprintf(out, cap, "gave up: bad=%u struct=%u overlap=%u told=%u lock=%u; delivered=%u noisy=%u; skips:",
+                     fe->dg.d_bad, fe->dg.d_struct, fe->dg.d_overlap, fe->dg.d_told, fe->dg.d_lock, fe->dg.ok, fe->dg.ok_noisy);
+    for (int i = 0; i < 16 && n > 0 && (size_t)n < cap; i++)
+        if (fe->dg.skips[i]) n += snprintf(out + n, cap - (size_t)n, " %d:%u", i, fe->dg.skips[i]);
+    if (n > 0 && (size_t)n < cap) n += snprintf(out + n, cap - (size_t)n, "; dc=%.1f", (double)fe->dg.dc_at);
+    if (fe->dg.prof_n && n > 0 && (size_t)n < cap) {
+        n += snprintf(out + n, cap - (size_t)n, " around dc dB:");
+        for (int i = 0; i < 17 && n > 0 && (size_t)n < cap; i++)
+            n += snprintf(out + n, cap - (size_t)n, " %.1f", 10.0 * log10((double)fe->dg.prof_sum[i] / (double)fe->dg.prof_n + 1e-9));
+    }
+    memset(&fe->dg, 0, sizeof fe->dg);
+    return n;
+}
+
+/* The last acquisition's power by FFT bin (its SEARCH_SYMS symbols), in 16 pieces of 64 bins from the lowest carrier
+ * frequency up, in dB from the strongest piece: where the radio's filter cuts the signal. 0 when there was none */
+int ofdm_frontend_spectrum(const ofdm_frontend_t *fe, float out[16]) {
+    double p[16], top = 0.0;
+    for (int s = 0; s < 16; s++) {
+        double a = 0.0;
+        for (int k = -512 + 64 * s; k < -512 + 64 * (s + 1); k++) a += fe->pow_bins[k & (OFDM_N - 1)];
+        p[s] = a;
+        if (a > top) top = a;
+    }
+    if (!(top > 0.0)) return 0;
+    for (int s = 0; s < 16; s++) out[s] = (float)(10.0 * log10(p[s] / top + 1e-12));
+    return 1;
+}
+
 /* Fewer symbols are looked ahead: every one leaves sooner by as many, and the channel between two of its places is fitted
  * from less of what comes after. Before the first samples only; 0 and more than it has been made for: as it is. */
 void ofdm_frontend_set_look(ofdm_frontend_t *fe, int symbols) {
@@ -3254,6 +3326,7 @@ void ofdm_frontend_status(const ofdm_frontend_t *fe, ofdm_status_t *out) {
     out->track_us   = fe->track_us;
     out->rot_us     = __atomic_load_n(&fe->rot_us, __ATOMIC_RELAXED);
     out->eq_us      = __atomic_load_n(&fe->eq_us, __ATOMIC_RELAXED);
+    out->fit_us     = __atomic_load_n(&fe->fit_us, __ATOMIC_RELAXED);
     out->wait_us    = fe->wait_us;
 }
 

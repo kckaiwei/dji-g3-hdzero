@@ -3,6 +3,69 @@
 All notable changes to OpenOFDM. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions marked `-experimental` are test builds: fly them only where losing the picture is safe.
 
+## [Unreleased] – v0.2.3 (draft)
+
+- **Goggles N3** (firmware 01.00.0900), by DoTheDIY (#3, #5): the same source builds both goggles. `tg dev pack`
+  writes `tinkerglass-mod.zip` for the Goggles 3 and `tinkerglass-mod-zv300.zip` for the N3; each installs only on
+  its own goggles ([BUILD-N3.md](docs/BUILD-N3.md)). On the N3: the 4-antenna DSP engine by default, E3T narrowband
+  (540p60) only, the LCD stays at DJI's 60 Hz, OK starts and stops recording (it has no Record button). DJI's camera
+  view by double tap stays Goggles 3 only for now. Alpha: bench-tested on the N3, not flown.
+- **Hide by impossibly coded blocks** for recordings without the receiver's marks: `cells video --hide --odd-rows`
+  raises the doubt of every block of a row that has blocks coded as no encoder does (2 such blocks: level 3, 3 or more:
+  level 4), so that Hide also replaces the row's other broken blocks. Long range 2 (OFDM_0042) against the HDZero
+  Goggle 2's recording of the same flight: pictures more than 2 % broken 2069 → 630 of 12582, broken area 2.27 → 1.64 %,
+  about what Hide with the DSP engine's own marks gives (1.61 %, the marks rebuilt from the log). On the goggles it is
+  `dev.conf hide_odd=1`, off: on top of those marks it did not help (1.61 → 1.66 %).
+
+- **DJI's camera view (double tap) works while OpenOFDM runs**: the tap that opens it waits until OpenOFDM has given the
+  screen up (panel back at its own rate, video plane released, HUD hidden); reception and lossless recording go on
+  behind it. The tap that closes it brings the picture and the HUD back. Before, the view took the plane OpenOFDM
+  held, and closing it made DJI's media service abort again and again. Not while DJI's recording runs with the panel
+  at the camera's rate: then the tap is ignored, as in the Analog mod. DJI's home screen no longer shows over the
+  cameras, nor for the moment between the view's end and OpenOFDM's picture. BACK while the view is open closes it and
+  brings OpenOFDM's picture back. OPENOFDM picked in Select Aircraft while the view is open closes it first; if OpenOFDM
+  runs behind it, its picture comes back, otherwise the channel list opens. If the list cannot have the screen, it says
+  so instead of closing without a word.
+- **Lossless recording waits up to 5 s for the SD card**: a card that is mounted a moment late (after the goggles were
+  connected to a computer, which borrows the card over USB) no longer ends the recording at once. If none comes, the
+  HUD shows NO SD CARD for 10 s, whatever the Warnings setting.
+- **Select Aircraft → OPENOFDM while Analog runs**: asks first, then stops Analog video and opens the channel list
+  once Analog has given the radio back (up to 30 s). BACK keeps Analog. By j4sper (#2).
+- **OPENOFDM has its own picture** in Select Aircraft.
+- **DSP 4 antennas**: the radio's VCO, RX tank and LNA are tuned for the chosen channel instead of fixed for R8
+  (earlynerd's 7d250a6).
+- **Range, simulated**: [docs/RANGE.md](docs/RANGE.md) says what limits the DSP engine with a weak signal, and what the
+  `weights` of `dev.conf` that correct after combining would bring in motion. No default changed. `test/range_sim.cpp`.
+- **DSP 4 antennas, radio programs**: earlynerd's newer AP and CP (1d34efe, 67d9f44, e607670, bd6bf91, 87dfa7f, bb55fd9). With no
+  signal they no longer overrun: before, the search for a signal took longer than the radio's buffer holds, some 45 times
+  in 2 s, and the following weights were switched off. The guard gives them back after 2.6 s without overruns. After a
+  drop the picture comes back instead of hanging for 6 to 28 s at full signal, and the first lock after power-on no longer
+  waits for a drifted NCO.
+- **DSP 4 antennas, the receiver's own DC**: the LO sits 105 kHz below the channel and the NCO brings the channel back,
+  so the receiver's DC and the spur around it land on carrier -5 instead of -1, near the middle of the empty carriers
+  (-11..+3): 9 carriers from the first data carrier above instead of 5, 7 from the one below instead of 11. Against
+  the diagonal stripes of broken blocks at +45 dB gain, as earlynerd suggested. `dev.conf` `lo_offset=0` puts it back.
+- **Radio start**: re-inits the AFE when a warm restart left the stock lock bit set (Spacebug).
+- **Setup D** (Spacebug): adaptive genlock trim, NEON 2:3 upscale for the 540 modes, 5-bin LO canceller.
+- **OSD**: the datalink stays in step with the picture.
+- **On signal loss** (new setting, default `Last picture 8 s`): a lost picture no longer throws you onto the search
+  page after 1.5 s, nor does a start of the stream anew (watchdog, radio restart). The last picture stays with
+  SIGNAL LOST and the seconds since the last complete picture in the HUD while the receiver searches behind it; the
+  search page comes only after the time chosen (5, 8, 15 or 30 s, never, or at once as before). Rows of pictures that
+  never complete no longer keep SIGNAL LOST away. The lossless recording never contains the held picture.
+- **REC counter**: with only the lossless recording running, DJI's REC sign counts up again instead of staying at 0:00.
+- Recordings note the engine and radio image; `tools/cells.c` reads old and new files.
+- **540p90** (not flown yet): new menu setting **Video mode** (`Auto`, `720p60`, `1080p30`, `540p90`); a fixed mode is
+  decoded even before the VTX names it. With `540p90` the panel runs at 90 Hz (dev.conf `panel_90` for Auto). On the N3 the panel stays at its 60 Hz;
+  there Video mode acts on the DSP engine only (E3T on the N3 is 540p60).
+- **Lossless recording at 540p90**: all 90 pictures a second (about 550 MB a minute); every record now carries the
+  camera's rate. `tools/cells` and `cells2video.py` make 90 fps videos of them; older files are read as before.
+- Status page names the received mode (540p90, not 540p60).
+- `flight_report.py` counts shown% by the mode's rate; `sidebyside.py` runs its clock at 90 fps for 540p90
+  (`--source-fps`).
+- Known: at mid range the picture can break up for 10-25 s where an HDZero goggle stays clean, and it comes back
+  slowly. Flown on R5 only.
+
 ## [v0.2.2] – lossless recording by default, recordings to video in one command
 
 - **Recording: Lossless (60 fps)** is the new default. With *Both*, DJI's own recording often broke up while the

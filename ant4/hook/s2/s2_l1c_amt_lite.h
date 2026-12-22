@@ -86,4 +86,15 @@ _Static_assert(offsetof(struct s2_amt_lite_mailbox, rsp_seq) == 0x24u, "AMT Lite
 _Static_assert(offsetof(struct s2_amt_lite_mailbox, tune) == 0x38u, "AMT Lite tune layout");
 _Static_assert(sizeof(struct s2_amt_lite_mailbox) == 0xa0u, "AMT Lite mailbox size");
 
+/* CONFIGURE's second argument: the Band 4 RX mask in bits 0..15, the LO's offset from the channel in signed kHz in bits
+ * 16..31 (ours; earlynerd's L1C of 67d9f44 in ant4u/ takes 0..500 in bits 16..30 only) */
+static inline uint32_t s2_amt_lite_cfg_arg(uint32_t ant_mask, int32_t lo_off_khz)
+{
+    return (ant_mask & 0xffffu) | (((uint32_t)lo_off_khz & 0xffffu) << 16);
+}
+static inline int32_t s2_amt_lite_cfg_lo_off(uint32_t arg)
+{
+    return (int32_t)(int16_t)(uint16_t)(arg >> 16);
+}
+
 #endif

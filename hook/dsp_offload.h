@@ -64,6 +64,7 @@
 #define DSP_CTL_BOOT            1u
 #define DSP_CTL_RPC             2u
 #define DSP_CTL_HALT            3u
+#define DSP_CTL_FE27            4u   /* N3: the DSP front end in the stream (hook/fe27_run.h): a1 0 off, 1 on, 2 ask */
 
 /* Clean-room DSP RPC opcodes (1..25, matching dsp/build_dsp.py) */
 #define DSP_OP_FFT64            1u

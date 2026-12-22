@@ -61,19 +61,23 @@ static inline int beam_both(beam_t *b, beam_other_t *o, uint64_t t) {
     beam_seen(&o->b, t);
     return o->b.steady >= BEAM_OTHER ? beam_swap(b, o) : 0;
 }
+/* How far from a refresh a sync may be to count for it: half way to the other one, at most 2.5 ms (90 and 100 Hz are only
+ * 1.1 ms apart, 60 and 100 Hz 6.7 ms) */
+static inline double beam_apart(double a, double b) { const double h = 0.5 * fabs(a - b); return h < 2500.0 ? h : 2500.0; }
 /* The same from two syncs in a row, `d` us apart, the second at t */
 static inline int beam_vote(beam_t *b, beam_other_t *o, uint64_t t, double d) {
-    const double e = fabs(d - beam_nominal(b)), x = fabs(d - beam_nominal(&o->b));
-    o->votes = x < 2500.0 && e > 2500.0 ? o->votes + 1 : 0;
+    const double e = fabs(d - beam_nominal(b)), x = fabs(d - beam_nominal(&o->b)), w = beam_apart(beam_nominal(b), beam_nominal(&o->b));
+    o->votes = x < w && e > w ? o->votes + 1 : 0;
     if (o->votes < BEAM_STEADY / 2) return 0;
     o->b.period = 0.0;
     beam_seen(&o->b, t);
     return beam_swap(b, o);
 }
 /* The refresh that syncs in a row show, against the one wanted: did the panel take it? `was`: the one before */
+#define BEAM_ALIKE 500.0          /* us: refreshes this near cannot be told apart by syncs */
 static inline int beam_took(const double *t, int n, double T, double was) {
     int old = 0;
-    if (fabs(T - was) < 2500.0) return 1;                      /* cannot be told */
+    if (fabs(T - was) < BEAM_ALIKE) return 1;                  /* cannot be told (90 against 100 Hz can: 1.1 ms) */
     for (int i = 1; i < n; i++) old += fabs(t[i] - t[i - 1] - was) < fabs(t[i] - t[i - 1] - T);
     return 2 * old < n - 1;
 }

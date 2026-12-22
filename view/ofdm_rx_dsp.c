@@ -6,7 +6,10 @@
  * engine's receivers in this viewer are other builds of that name, ofdm_rx.h); changed since: the names, and OFDM_RX_DSP
  * at the end, and the count of the picture's symbols (SEQ_*, DSP_SEQ; fe_gap, fe_phase). */
 #include "ofdm_rx_dsp.h"
+#include "bad_carriers.h"
+#include "ofdm_blocks.h"
 #include "ofdm_tables.h"
+#include "../gen/tg_open_ofdm_contract.h"    /* TG_TUNE_LAYOUT */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,10 +17,24 @@
 #include <arm_neon.h>
 #endif
 
+/* How many symbols past the frame a picture is waited for. The N3 has a trial of one more: its short pictures
+ * missed one symbol's cells, all with two of the symbols before not taken (docs/N3-TODO.md item 21). */
+#if TG_TUNE_LAYOUT == 2
+#define DSP_TAIL_END (OFDM_TAIL_END + 1)
+#else
+#define DSP_TAIL_END OFDM_TAIL_END
+#endif
+
 #define FLY_MAX        30
 #define BAD_SYM        0.05f   /* was 0.016: -18 dB, where the picture is still a good one; noise has its own test (SK_NOISE) */
+#define BAD_KEEP       0.316f  /* -5 dB: with fly_keep, while the sequences are known, a symbol only this bad counts against its picture */
 #define BAD_SEQ        0.085f  /* -10.7 dB: BAD_SYM while the sequences are known (seq_left), "DSP 4 antennas (upstream)" only */
+/* The AP of e607670 (DSP 4 antennas, ant4/) measures its error against the level of the combined pilots, no longer against
+ * the data's power, which noise made larger; it marks its packets with S2_FLAG_AXES. For those, as his ofdm_frontend.c: */
+#define BAD_SYM_PIL    0.065f  /* -11.9 dB */
+#define BAD_SEQ_PIL    0.115f  /* -9.4 dB while the sequences are known; and noise alone does not drop such a picture */
 #define S2_FLAG_AXES   0x20u   /* upstream's S2_OFDM_SYM_FLAG_AXES (67d9f44): inner_q15 is the signed Q15 share on the axes */
+#define S2_FLAG_DOUBT  0x40u   /* S2_OFDM_SYM_FLAG_DOUBT: the chunk's doubt block holds this symbol's bits */
 #define S2_GAP_MOST    4096u
 #define S2_TWICE_MOST  96u     /* 3 chunks, all there are buffers for; more than that in a row is a new count */
 #define S2_LOCK_WINDOW 256u
@@ -444,10 +461,19 @@ struct ofdm_frontend {
 
     int                seq_on;                          /* 0: as it was (OFDM_SEQ=0 in the environment) */
     int                upstream;                        /* ofdm_dsp_set_upstream */
+    int                fly_keep;                        /* ofdm_dsp_set_fly_keep */
+    int                carrier_marks;                   /* ofdm_dsp_set_carrier_marks */
+    bad_carriers_t     bc;                              /* the places in a symbol that come wrong every time (bad_carriers.h) */
+    unsigned           bc_turn;                         /* pictures: which rows bc looks at */
+    int                by_pil;                          /* the last packet was of an AP that slices by its pilots (BAD_SYM_PIL) */
+    const ofdm_mode_t *want;                            /* ofdm_dsp_set_mode */
     int                seq_left, seq_run, seq_not;      /* SEQ_KEEP; SEQ_FILLs in a row up to this symbol */
     uint64_t           sync_at;                         /* 1 + the last symbol that was SEQ_SYNC; 0: none since the reset */
     int                ph_next, ph_odd, ph_odd_n;       /* the pilot phase due, -1: not known; another one and how often */
     int                kept, filled;                    /* this picture: symbols the old rule would have left out; that never came */
+    int                skipped;                         /* this picture: symbols in its range that fe_takes() refused */
+    uint16_t           skipped_at[24];                  /* the first of them, counted from the picture's start */
+    uint32_t           full_pics;                       /* complete pictures, to log one now and then for comparison */
     ofdm_dsp_count_t   count;
 
     sym_kinds_t        kinds;
@@ -464,6 +490,7 @@ struct ofdm_frontend {
 
 static void fe_mode_changed(ofdm_frontend_t *fe) {
     const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
+    bc_reset(&fe->bc);                                  /* (another mode has other places) */
     fe->cycle = (1u << m->long_every) - 1u;
     fe->shown_mode = m;
     ps_mode(&fe->picture, m);
@@ -492,10 +519,11 @@ static void fe_gap(ofdm_frontend_t *fe, uint32_t n, int ph) {
     const uint64_t s0 = fe->eq_sym_in, from = fe->frame_start + (uint64_t)fe->picture.from;
     if (!fe->in_frame || fe->seq_left <= 0 || s0 < from || s0 + n >= fe->frame_start + (uint64_t)m->frame) return;
     const size_t max = ofdm_mode_stream(m);
-    const int symbols = __atomic_load_n(&fe->doubt, __ATOMIC_RELAXED) == 4;
+    const int symbols = __atomic_load_n(&fe->doubt, __ATOMIC_RELAXED) >= 4;
     for (uint32_t i = 0; i < n; i++) {
         size_t c = (size_t)g_lay.n_cell[(ph + (int)(n - i)) & 3];
         if (c > max - fe->n_cells) c = max - fe->n_cells;
+        bc_symbol(&fe->bc, fe->n_cells);
         memset(fe->cells + fe->n_cells, symbols ? 7 << OFDM_SYMBOL_SHIFT : 0, c);      /* (empty is as bad as can be) */
         fe->n_cells += c;
         fe->filled++;
@@ -526,10 +554,11 @@ static uint8_t fe_marks(int mode, double err) {
     static float from[7];                                  /* only ever by the one thread that pushes symbols */
     if (!mode) return 0;
     int at = 0;
-    if (mode == 4) {
+    if (mode >= 4) {
         if (from[6] == 0.0f) for (int i = 0; i < 7; i++) from[i] = powf(10.0f, 0.1f * DB[i]);
         while (at < 7 && err > (double)from[at]) at++;
     }
+    if (mode == 5) return (uint8_t)(at << OFDM_SYMBOL_SHIFT);      /* OFDM_DOUBT_CELL is the slicer's, cell by cell */
     return (uint8_t)(at << OFDM_SYMBOL_SHIFT | (err > (double)DOUBT_EVM ? OFDM_DOUBT_SIGN : 0));
 }
 
@@ -569,7 +598,22 @@ static void fe_take_cells(ofdm_frontend_t *fe, int ph, uint8_t doubt) {
     }
     for (; i < n; i++) dst[i] = qc[at[i]] ^ gxc[i];
     if (doubt) for (i = 0; i < n; i++) dst[i] |= doubt;
+    bc_symbol(&fe->bc, fe->n_cells);
+    /* the places that come wrong in every symbol: their blocks are looked at by "Hide broken blocks" (marks 4 and 5) */
+    if (fe->carrier_marks) bc_mark(&fe->bc, dst, n, __atomic_load_n(&fe->doubt, __ATOMIC_RELAXED));
     fe->n_cells += n;
+}
+
+/* One row in four (another four each picture) for bad_carriers.h: its luma blocks, after the row went on its way */
+static void fe_bc_row(ofdm_frontend_t *fe, const ofdm_mode_t *m, int row) {
+    if (m->unit.luma != 22 || ((unsigned)row & 3u) != (fe->bc_turn & 3u)) return;  /* (ofdm_luma_odd knows those only) */
+    const size_t rc = ofdm_mode_row_cells(m), uc = (size_t)ofdm_unit_cells(m->unit);
+    const uint8_t *cells = fe->cells + (size_t)row * rc;
+    for (int u = 0; u < m->units; u++)
+        for (int j = 0; j < 2; j++) {
+            const size_t at = (size_t)u * uc + 22u * (size_t)j;
+            bc_block(&fe->bc, (size_t)row * rc + at, 22, ofdm_luma_odd(m, cells + at));
+        }
 }
 
 static void fe_start_frame(ofdm_frontend_t *fe, uint64_t s, int picture) {
@@ -617,12 +661,15 @@ static void fe_start_frame(ofdm_frontend_t *fe, uint64_t s, int picture) {
     fe->frame_sched = due;
     fe->frame_syms = fe->frame_bad = fe->frame_noise = 0;
     fe->kept = fe->filled = 0;
+    fe->skipped = 0;
     fe->picture.run = 0;
     fe->picture.header = seen;
     if (fe->in_frame) fe->dropped++;
     fe->in_frame = 1;
     fe->have_start = 1;
     fe->frame_start = start;
+    if (fe->bc.n_at) { bc_end(&fe->bc); fe->bc_turn++; }
+    bc_begin(&fe->bc);
     fe->n_cells = 0;
     fe->rows_emitted = 0;
     if (fe->on_row) fe->on_row(fe->row_ctx, -1, NULL, 0, vm_mode(&fe->vtx_mode)); /* begins; the one before is over */
@@ -637,6 +684,7 @@ ofdm_frontend_t *ofdm_dsp_create(ofdm_band_t band) {
     fe->ph_next = -1;
     const char *e = getenv("OFDM_SEQ");
     fe->seq_on = !(e && e[0] == '0');
+    fe->carrier_marks = 1;
 
     fe->cells = (uint8_t *)malloc(OFDM_MAX_STREAM);
     fe->kinds.came_n = 64u;
@@ -695,6 +743,21 @@ void ofdm_dsp_set_doubt(ofdm_frontend_t *fe, int on) {
 }
 
 void ofdm_dsp_set_upstream(ofdm_frontend_t *fe, int on) { if (fe) fe->upstream = on != 0; }
+void ofdm_dsp_set_fly_keep(ofdm_frontend_t *fe, int on) { if (fe) fe->fly_keep = on != 0; }
+void ofdm_dsp_set_carrier_marks(ofdm_frontend_t *fe, int on) { if (fe) fe->carrier_marks = on != 0; }
+int  ofdm_dsp_bad_carriers(const ofdm_frontend_t *fe, uint32_t *looks, uint32_t *found) {
+    if (!fe) return 0;
+    if (looks) *looks = fe->bc.looks;
+    if (found) *found = fe->bc.found;
+    int n = 0;
+    for (int p = 0; p < BC_POS; p++) n += fe->bc.bad[p];
+    return n;
+}
+
+void ofdm_dsp_set_mode(ofdm_frontend_t *fe, int which) {
+    static const ofdm_mode_t *const CHOSEN[] = { NULL, &OFDM_MODE_720P60, &OFDM_MODE_1080P30, &OFDM_MODE_540P90 };
+    if (fe) __atomic_store_n(&fe->want, which > 0 && which < 4 ? CHOSEN[which] : NULL, __ATOMIC_RELAXED);
+}
 
 void ofdm_dsp_count(const ofdm_frontend_t *fe, ofdm_dsp_count_t *out) { *out = fe->count; }
 
@@ -719,10 +782,58 @@ static int fe_takes(ofdm_frontend_t *fe, uint64_t s, shares_t c, place_t at, int
     return 1;
 }
 
+void ofdm_dsp_doubt_of(const uint8_t *block, unsigned s, uint8_t out[S2_DOUBT_BYTES]) {
+    const uint8_t *bank = block + (size_t)(s >> 2) * 4u * S2_DOUBT_BYTES;
+    memcpy(out, bank + 64u * (s & 3u), 64u);
+    memcpy(out + 64, bank + 256u + 48u * (s & 3u), 48u);
+}
+
+/* 8 bits to 8 bytes of OFDM_DOUBT_CELL (0x10), byte i of bit i */
+static inline uint64_t dbt_spread(unsigned v) {
+    const uint64_t t = ((uint64_t)v * 0x0101010101010101ull) & 0x8040201008040201ull;
+    return ((t + 0x7f7f7f7f7f7f7f7full) & 0x8080808080808080ull) >> 3;
+}
+
+void ofdm_dsp_doubt_cells(uint8_t *q, const uint8_t doubt[S2_DOUBT_BYTES], unsigned ph) {
+    const unsigned b = (ph >> 4) & 15u, r = b & 7u;
+    uint8_t lin[S2_DOUBT_BYTES + 2];                   /* bin k at bit k: from base_f & 8 on, the halves' bytes swap */
+    for (unsigned w = 0; w < S2_DOUBT_BYTES; w += 2u) {
+        lin[w]      = doubt[w + (b >> 3 & 1u)];
+        lin[w + 1u] = doubt[w + 1u - (b >> 3 & 1u)];
+    }
+    lin[S2_DOUBT_BYTES] = lin[S2_DOUBT_BYTES + 1] = 0;
+    for (unsigned g = 0; 8u * g < (unsigned)OFDM_EQ_NB; g++) {     /* carriers 8g .. 8g + 7 are bins 8g + r .. */
+        unsigned v = ((unsigned)lin[g] | (unsigned)lin[g + 1u] << 8) >> r & 0xffu;
+        const unsigned left = (unsigned)OFDM_EQ_NB - 8u * g;
+        if (left < 8u) {
+            v &= (1u << left) - 1u;
+            for (unsigned i = 0; i < left; i++) q[8u * g + i] |= (uint8_t)(dbt_spread(v) >> (8u * i));
+            break;
+        }
+        uint64_t x;
+        memcpy(&x, q + 8u * g, 8);
+        x |= dbt_spread(v);
+        memcpy(q + 8u * g, &x, 8);
+    }
+}
+
+int ofdm_dsp_doubt_bit(const uint8_t doubt[S2_DOUBT_BYTES], unsigned ph, unsigned j) {
+    const unsigned b = (ph >> 4) & 15u, k = j + (b & 7u), t = k & 31u;
+    const unsigned bit = (((b & 8u) + t) & 15u) | (t & 16u);
+    return (doubt[4u * (k >> 5) + (bit >> 3)] >> (bit & 7u)) & 1;
+}
+
 void ofdm_dsp_push(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
                    uint16_t inner_q15, uint16_t evm_q15, float band_pwr,
                    const int16_t dl_iq[6], const uint8_t nib[448],
                    ofdm_frame_cb_t on_frame, void *ctx) {
+    ofdm_dsp_push_doubts(fe, sym_idx, ph, flags, inner_q15, evm_q15, band_pwr, dl_iq, nib, NULL, on_frame, ctx);
+}
+
+void ofdm_dsp_push_doubts(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
+                          uint16_t inner_q15, uint16_t evm_q15, float band_pwr,
+                          const int16_t dl_iq[6], const uint8_t nib[448], const uint8_t doubt[S2_DOUBT_BYTES],
+                          ofdm_frame_cb_t on_frame, void *ctx) {
     if (!fe || !nib) return;
     uint32_t gap = 0;
     fe->verdict = -1;
@@ -782,6 +893,11 @@ void ofdm_dsp_push(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t fl
         if (g_lay.all_data[idx] && (b & 0x0cu) == 0u) in_cnt++;
         ax_cnt += g_lay.all_data[idx] & ((b & 0x0cu) == 4u);
     }
+    /* the slicer's own doubts (ap_ofdm.c S2_AP_DOUBT, dsp_ofdm_kernels.py _ref_rot_slice_doubt) */
+    if (doubt && (flags & S2_FLAG_DOUBT) && __atomic_load_n(&fe->doubt, __ATOMIC_RELAXED) == 5) {
+        ofdm_dsp_doubt_cells(fe->eq_qcode + B0, doubt, ph);
+        fe->count.doubt_syms++;
+    }
     const float inner = (g_lay.n_all_data > 0)
                       ? ((float)in_cnt / (float)g_lay.n_all_data)
                       : ((float)inner_q15 / 32768.0f);
@@ -796,8 +912,11 @@ void ofdm_dsp_push(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t fl
     }
 
     sk_came(&fe->kinds, s, band_pwr);
-    /* upstream's AP of 67d9f44 says how many points lie on the axes; ours say nothing there (as the E3T frontend uses it) */
-    const int fw_axes = fe->upstream && (flags & S2_FLAG_AXES);
+    /* upstream's AP of 67d9f44 and ours of e607670 (ant4/) say how many points lie on the axes (as the E3T frontend uses it);
+     * the 2-antenna AP says nothing there */
+    const int fw_axes = (flags & S2_FLAG_AXES) != 0u;
+    fe->by_pil = fw_axes && !fe->upstream;
+    const double bad_sym = fe->by_pil ? (double)BAD_SYM_PIL : (double)BAD_SYM;
     const shares_t sh = { inner, fw_axes ? (float)(int16_t)inner_q15 / 32767.0f : 0.0f };
     int picture = sk_picture(&fe->kinds, s, sh), fill = 0, sync = 0;
     const float axes = (float)ax_cnt / (float)g_lay.n_all_data;
@@ -816,7 +935,7 @@ void ofdm_dsp_push(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t fl
         if (fe->seq_left > 0) picture = !(fill || sync);
     }
     const double err = (double)evm_q15 / 32768.0;
-    fe->verdict = !good || (picture && err > (double)BAD_SYM) ? 1 : picture ? 0 : -1;
+    fe->verdict = !good || (picture && err > bad_sym) ? 1 : picture ? 0 : -1;
     fe->verdict_err = picture ? err : 0.0;
     if (picture) {                                          /* (bad ones too, they are what the picture shows) */
         fe->evm_sum += err;
@@ -838,7 +957,9 @@ void ofdm_dsp_push(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t fl
     if (fe->in_frame && s >= fe->frame_start + (uint64_t)m->picture_from) {
         const int noise = inner > SK_NOISE;
         fe->frame_syms++;
-        const double bad_at = (fe->upstream && fe->seq_left > 0) ? (double)BAD_SEQ : (double)BAD_SYM;
+        const double bad_at = (fe->fly_keep && fe->seq_left > 0) ? (double)BAD_KEEP
+                            : (fe->by_pil && fe->seq_left > 0) ? (double)BAD_SEQ_PIL
+                            : (fe->upstream && fe->seq_left > 0) ? (double)BAD_SEQ : bad_sym;
         if (fe->frame_sched && err > bad_at) fe->frame_bad++;
         if (noise) fe->frame_noise++;
         ps_symbol(&fe->picture, (int)(s - fe->frame_start), picture, sk_quiet(&fe->kinds));
@@ -847,30 +968,56 @@ void ofdm_dsp_push(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t fl
         if (s >= fe->frame_start + (uint64_t)fe->picture.from &&
             fe_takes(fe, s, sh, at_p, fill)) {
             fe_take_cells(fe, cell_ph, fe_marks(__atomic_load_n(&fe->doubt, __ATOMIC_RELAXED), err));
+        } else {
+            if (fe->skipped < 24) fe->skipped_at[fe->skipped] = (uint16_t)(s - fe->frame_start);
+            fe->skipped++;
         }
 
         if (fe->on_row && !is_undecoded_mode(&fe->dl.osd)) {
             const size_t rc = ofdm_mode_row_cells(m);
             while (fe->rows_emitted < m->rows && fe->n_cells >= (size_t)(fe->rows_emitted + 1) * rc) {
                 fe->on_row(fe->row_ctx, fe->rows_emitted, fe->cells + (size_t)fe->rows_emitted * rc, rc, m);
+                if (fe->carrier_marks) fe_bc_row(fe, m, fe->rows_emitted);
                 fe->rows_emitted++;
             }
         }
 
-        if (fe->n_cells >= ofdm_mode_stream(m) || s >= fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
+        if (fe->n_cells >= ofdm_mode_stream(m) || s >= fe->frame_start + (uint64_t)m->frame + DSP_TAIL_END + 1u) {
             fe->in_frame = 0;
             const size_t full = ofdm_mode_stream(m);
-            if (fe->n_cells < full) fe->count.short_pics++;
+            /* where the symbols without cells are: one short picture in 64 into the log, one complete one in 512 */
+            const int cut = fe->n_cells < full;
+            if (cut ? fe->count.short_pics++ % 64u == 0u : fe->full_pics++ % 512u == 0u) {
+                char at[160];
+                int o = 0;
+                at[0] = 0;
+                for (int i = 0; i < fe->skipped && i < 24; i++) o += snprintf(at + o, sizeof at - (size_t)o, " %u", fe->skipped_at[i]);
+                fprintf(stderr, "open_ofdm (s2): %s picture: %zu of %zu cells missing, ended at symbol %d (frame %d), "
+                        "%d symbols not taken (picture from %d, found %d) at%s\n", cut ? "short" : "full",
+                        full - (fe->n_cells < full ? fe->n_cells : full), full, (int)(s - fe->frame_start),
+                        m->frame, fe->skipped, m->picture_from, fe->picture.from, at);
+            }
             if (fe->n_cells + ofdm_mode_row_cells(m) < full) fe->count.lost_pics++;
             if (fe->kept) { fe->count.saved_pics++; fe->count.kept += (uint64_t)fe->kept; }
             if (fe->filled) { fe->count.gap_pics++; fe->count.filled += (uint64_t)fe->filled; }
-            if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
+            /* e607670: a picture begun on the sequences (not on schedule) is not dropped for noise alone */
+            const int drop_noise = (!fe->by_pil || fe->seq_left == 0 || fe->frame_sched) && 2 * fe->frame_noise > fe->frame_syms;
+            if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || drop_noise) {
                 fe->dropped++;
             } else {
                 __atomic_store_n(&fe->frames, fe->frames + 1u, __ATOMIC_RELAXED);
                 deliver = 1;
             }
         }
+    }
+
+    /* the mode chosen in the menu, as long as the VTX has not named one: then its word counts */
+    const ofdm_mode_t *want = __atomic_load_n(&fe->want, __ATOMIC_RELAXED);
+    if (want && want->band == fe->band && !told_mode_from_osd(&fe->dl.osd, fe->band) &&
+        vm_told(&fe->vtx_mode, want)) {
+        if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; }
+        fe_mode_changed(fe);
+        return;
     }
 
     if (fe->dl.osd.packets != fe->told_packets) {

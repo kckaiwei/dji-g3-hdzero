@@ -13,6 +13,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
+#include "../gen/tg_open_ofdm_contract.h"
 
 #ifndef HOOK_PAIR
 #define IQP_NO_PAIR
@@ -21,12 +22,26 @@
 #include "../view/antenna.h"
 #include "cp_offload.h"
 #include "dsp_offload.h"
+#if TG_TUNE_LAYOUT == 2
+/* Goggles N3: an antenna's noise from the others (ap_mrc4.h): one of them read 3 to 15 times the others' power but
+ * decoded 7 dB worse (2026-12-20), noise or interference that the plain strongest eigenvector would follow */
+#define AP_MRC4_WHITEN 1
+/* By the user's word (2026-12-20): all four antennas in the combine, the noise-whitened weights decide (no antenna left out by name) */
+#define AP_MRC4_SKIP 0x00u
+/* the weights from the mean covariance of about the last 8 frames (4 ms, some 256 records), not each block alone: they
+ * stepped by the noise every 2 ms and the decoder gave up a fifth of the pictures (2026-12-21); new ones every frame,
+ * of 32 records (ap_mrc4_frame), each step in two halves */
+#define AP_MRC4_AVG 3u
+#endif
 #include "ap_mrc4.h"
 #define CP_OFDM27_HOT __attribute__((aligned(8)))
 #ifdef HOOK_PAIR
 #include "ap_pair.h"
 #endif
 #include "cp_ofdm27.h"
+#if TG_TUNE_LAYOUT == 2
+#include "n3_scan_slot.h"
+#endif
 
 typedef int      (*omc_init_fn)(void);
 typedef int      (*kal_task_create_fn)(void **handle, const void *attr);
@@ -37,15 +52,15 @@ typedef void    *(*dev_open_id_fn)(uint32_t dev_id, uint16_t flags);
 typedef int      (*dev_read_fn)(void *dev, uint32_t off, void *buf, uint32_t len);
 typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint32_t len);
 
-/* The firmware's functions (Thumb: bit 0 set) */
-#define STOCK_OMC_INIT   ((omc_init_fn)0x0000a625u)
-#define KAL_TASK_CREATE  ((kal_task_create_fn)0x0001e3d1u)
-#define VTASK_DELAY      ((vtask_delay_fn)0x00031809u)
-#define XTASK_GET_TICK   ((xtask_tick_fn)0x000350edu)
-#define DEV_FIND_NAME    ((dev_find_name_fn)0x0000e311u)
-#define DEV_OPEN_ID      ((dev_open_id_fn)0x0000e36du)
-#define DEV_READ         ((dev_read_fn)0x0000e399u)
-#define DEV_WRITE        ((dev_write_fn)0x0000e425u)
+/* The firmware's functions (Thumb: bit 0 set), per goggles model in contract.json ("symbols") */
+#define STOCK_OMC_INIT   ((omc_init_fn)TG_SYMBOLS_OMC_INIT)
+#define KAL_TASK_CREATE  ((kal_task_create_fn)TG_SYMBOLS_KAL_TASK_CREATE)
+#define VTASK_DELAY      ((vtask_delay_fn)TG_SYMBOLS_VTASK_DELAY)
+#define XTASK_GET_TICK   ((xtask_tick_fn)TG_SYMBOLS_XTASK_GET_TICK)
+#define DEV_FIND_NAME    ((dev_find_name_fn)TG_SYMBOLS_DEV_FIND_NAME)
+#define DEV_OPEN_ID      ((dev_open_id_fn)TG_SYMBOLS_DEV_OPEN_ID)
+#define DEV_READ         ((dev_read_fn)TG_SYMBOLS_DEV_READ)
+#define DEV_WRITE        ((dev_write_fn)TG_SYMBOLS_DEV_WRITE)
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 #define REG16(addr) (*(volatile uint16_t *)(uintptr_t)(addr))
@@ -58,9 +73,9 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define MPU_RASR  0xe000eda0u
 
 /* The receiver's sample dump: its engine, and its control word in the physical layer core's RAM */
-#define L1C_DUMP_BASE_PTR  0x71202780u
-#define L1C_RXDFE_DUMP_CTL 0x71203634u
-#define IQ_DUMP_FALLBACK   0x50020000u
+#define L1C_DUMP_BASE_PTR  TG_RADIO_L1C_DUMP_BASE_PTR
+#define L1C_RXDFE_DUMP_CTL TG_RADIO_L1C_RXDFE_DUMP_CTL
+#define IQ_DUMP_FALLBACK   TG_RADIO_IQ_DUMP_FALLBACK
 
 #define ODJI_MAGIC           0x494a444fu
 #define CMD_PING             1u
@@ -70,26 +85,64 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_RESTORE_DIGITAL  14u
 #define READ_MAX             0x00100000u
 
-/* The O4 search's channels: bandwidth code << 16 | channel, twice for each of two */
-#define G3_SCAN_SLOT0_A      0x71286ab0u
-#define G3_SCAN_SLOT1_A      0x71286ab8u
-#define G3_SCAN_SLOT1_BW     0x71286abcu
-#define G3_SCAN_SLOT0_B      0x71286ac4u
-#define G3_SCAN_SLOT1_B      0x71286ac8u
+/* The O4 search's channels and what is tuned, per goggles model in contract.json ("tune"). Layout 1 (Goggles 3): five
+ * words, bandwidth code << 16 | channel, twice for each of two slots, the channel in the low 16 bits of cur_nf. Layout 2
+ * (Goggles N3): the scan word and two slot words, the channel in the high 16 bits of cur_nf (tinkerglass-mod-analog#33). */
+#define TUNE_LAYOUT          TG_TUNE_LAYOUT
+#ifdef HOOK_PAIR
+#define PK_N3                0      /* the pair image is the Goggles 3's */
+#else
+#define PK_N3                (TG_TUNE_LAYOUT == 2)
+#endif
+/* the N3's receivers for OpenOFDM: all four. The inner two (R0, R1) have no I/Q calibration, but decoded as well as A2 alone
+ * (2026-12-20 16:14: R0 -14.8..-18.9 dB, R1 -15.6..-17.4, A2 -14.7..-17.7); bit 2 (A3) still counts 18 dB less (N3_OFDM_DOUBT) */
+#define N3_OFDM_ANTS         0x0fu
+#define TUNE_CUR_NF          TG_TUNE_CUR_NF
+#define TUNE_CUR_NF_SHIFT    TG_TUNE_CUR_NF_SHIFT
+#define TUNE_SCAN_BW         TG_TUNE_SCAN_BW
+#define TUNE_SLOT_A          TG_TUNE_SLOT_A
+#define TUNE_SLOT_BW         TG_TUNE_SLOT_BW
+#define TUNE_SLOT_B          TG_TUNE_SLOT_B
+#define TUNE_SLOT_B_BW       TG_TUNE_SLOT_B_BW
+/* the Goggles 3's names for them, as the code below has them */
+#define G3_SCAN_SLOT0_A      TUNE_SCAN_BW
+#define G3_SCAN_SLOT1_A      TUNE_SLOT_A
+#define G3_SCAN_SLOT1_BW     TUNE_SLOT_BW
+#define G3_SCAN_SLOT0_B      TUNE_SLOT_B
+#define G3_SCAN_SLOT1_B      TUNE_SLOT_B_BW
+#define L1C_RF_CUR_NF        TUNE_CUR_NF
+static const uint32_t tune_stock[5] = TG_TUNE_STOCK;
+static inline uint32_t tune_cur_nf(void) { return (REG32(TUNE_CUR_NF) >> TUNE_CUR_NF_SHIFT) & 0xffffu; }
 /* The four receivers: a counter of milliseconds while it is on, the mean of I^2 + Q^2 over the last one */
-#define RXDFE_TICKS(i)       (0x520410b8u + 0x1000u * (i))
-#define RXDFE_POWER(i)       (0x52041038u + 0x1000u * (i))
-#define L1C_RF_CUR_NF        0x71248f7cu  /* the same for what is tuned */
+#define RXDFE_TICKS(i)       (TG_RXDFE_TICKS_BASE + 0x1000u * (i))
+#define RXDFE_POWER(i)       (TG_RXDFE_POWER_BASE + 0x1000u * (i))
 /* Two branches of L1C's O4 search: its listening and candidate-found states. HOLD sends both
- * to the search's own "keep listening" exit, so it never stops the receiver. */
+ * to the search's own "keep listening" exit, so it never stops the receiver. Goggles 3 only (contract.json "search");
+ * the N3's search is held by its own word (n3_hold). */
 /* The search uses four antennas, but at 20 MHz two. One call computes that for the receivers: instead, the number as
  * configured. (The same for the search's O4 detector, which nobody needs here, restarts the radio.) */
-#define L1C_RX_COUNT         0x7302f8a8u
-#define L1C_RX_COUNT_STOCK   0xfe1ff7fbu  /* bl limit */
-#define L1C_RX_COUNT_ALL     0xbf004608u  /* mov r0, r1; nop */
-#define L1C_SEARCH_BR        0x7302a690u
-#define L1C_SEARCH_STOCK     0xe027e146u
-#define L1C_SEARCH_HOLD      0xe11ae11bu
+#define SEARCH_HOLD_ON       TG_SEARCH_HOLD
+#define L1C_RX_COUNT         TG_SEARCH_RX_COUNT
+#define L1C_RX_COUNT_STOCK   TG_SEARCH_RX_COUNT_STOCK  /* bl limit */
+#define L1C_RX_COUNT_ALL     TG_SEARCH_RX_COUNT_ALL    /* mov r0, r1; nop */
+#define L1C_SEARCH_BR        TG_SEARCH_BR
+#define L1C_SEARCH_STOCK     TG_SEARCH_STOCK
+#define L1C_SEARCH_HOLD      TG_SEARCH_HOLD_WORD
+
+/* Goggles N3 zero-seize gate flag (contract.json "seize", view/load.c installs the stub): 1 while the ring streams, 0 during
+ * tune and restore, else the stock radio takes the receiver for 6 ms at a time */
+#if TG_SEIZE_ENABLE
+#define SEIZE_FLAG  TG_SEIZE_FLAG
+#define SCB_DCCMVAC 0xe000ef68u  /* D-cache clean by MVA to PoC */
+COLD static void seize_gate(uint32_t on)
+{
+    REG32(SEIZE_FLAG) = on;
+    REG32(SCB_DCCMVAC) = SEIZE_FLAG;   /* in case the AP D-cache holds the flag: L1C must see it */
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+#else
+#define seize_gate(on) ((void)(on))
+#endif
 
 struct __attribute__((packed)) odji_req {
     uint32_t magic;
@@ -131,15 +184,34 @@ static uint8_t *g_pk_fast;
 COLD static int usb_send_all(void *dev, const uint8_t *src, uint32_t len);
 
 /* Map 0x73000000..0x733fffff (4 MiB SHARERAM/HARQRAM) RW via unused MPU region R12 */
-static void map_shareram_mpu_r12(void)
+#if TG_SEIZE_ENABLE
+/* R15: 4 MiB at 0x71000000 in 512 KiB subregions, on: 0 and 1 (L1C ITCM, 1 MiB) and the seize flag's. XN, AP full,
+ * normal non-cacheable (TEX 1), SIZE 21 */
+#define PK_R15_FLAG_SUB (((uint32_t)TG_SEIZE_FLAG - 0x71000000u) >> 19)
+_Static_assert((uint32_t)TG_SEIZE_FLAG >= 0x71000000u && (uint32_t)TG_SEIZE_FLAG < 0x71400000u, "seize flag outside R15");
+#define PK_R15_RASR (0x1308002bu | ((~(3u | (1u << PK_R15_FLAG_SUB)) & 0xffu) << 8))
+#else
+#define PK_R15_RASR 0x13080027u
+#endif
+COLD static void map_shareram_mpu_r12(void)
 {
     REG32(MPU_RNR)  = 12u;
     REG32(MPU_RBAR) = 0x73000000u | 0x10u | 12u;
     /* XN=1 (bit28), AP=3 full RW (bits26:24), TEX=0 C=0 B=0 S=0, SIZE=21 (4 MiB -> 0x2a), EN=1 */
     REG32(MPU_RASR) = 0x1308002bu;
+#if TG_SEIZE_ENABLE
+    /* The N3 zero-seize gate flag (L1C DTCM alias) must be uncached, or a cached write or eviction hides it from L1C.
+     * Region R15 with L1C ITCM (map_l1c_itcm_mpu_r15), so R14 stays the CP's output slots' as on the Goggles 3: without
+     * it USB read those uncached, 5.3 cycles a sample against 1.5, and four antennas overran the ring (2026-12-20) */
+    REG32(MPU_RNR)  = 15u;
+    REG32(MPU_RBAR) = 0x71000000u | 0x10u | 15u;
+    REG32(MPU_RASR) = PK_R15_RASR;
+    REG32(MPU_RNR)  = 12u;
+#endif
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
 }
 
+#if TG_CAPS_WIDE
 /* Map 0x71000000..0x710fffff (1 MiB L1C ITCM) Non-Cacheable RW via unused MPU region R15 */
 COLD static void map_l1c_itcm_mpu_r15(void)
 {
@@ -266,6 +338,37 @@ COLD static void l1c_restore_rx_stock(void)
     (void)l1c_set_rx_nco_500k(0);
     g_pk_rf_cfg = 0u;
 }
+#else
+/* contract.json caps.wide = 0: these addresses are the Goggles 3's only. Nothing is written; narrowband only */
+#define L1C_SEARCH_STATE_REG 0u
+static uint32_t g_pk_rf_cfg;
+#if PK_N3
+/* Goggles N3: L1C ITCM mapped RW non-cacheable as on the Goggles 3, nothing written here. The viewer finds the
+ * filter words there itself (CMD_READ_MEM), checks each is found once and writes them (CMD_W32_BATCH, view/radio.c) */
+COLD static void map_l1c_itcm_mpu_r15(void)
+{
+    REG32(MPU_RNR)  = 15u;
+    REG32(MPU_RBAR) = 0x71000000u | 0x10u | 15u;
+    REG32(MPU_RASR) = PK_R15_RASR;
+    REG32(MPU_RNR)  = 12u;
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+}
+#else
+static void map_l1c_itcm_mpu_r15(void) {}
+#endif
+static __attribute__((unused)) int l1c_set_rx_wideband(int enable) { (void)enable; return 0; }
+#if PK_N3
+/* Goggles N3 fw 01.00.0900: experimental L1C rate-word/NCO path. An explicitly enabled viewer could set the checked
+ * bw=5 rate word (0x71015a0c, stock 30720000) to 27000000 and select IQ66. The N3 hook currently rejects this mode.
+ * A combined rate+NCO trial failed off-channel; rate-only and NCO-only were not isolated, so it remains disabled. */
+COLD static int l1c_resamp_27m_supported(void) { return 0; }
+#else
+static __attribute__((unused)) int l1c_resamp_27m_supported(void) { return 0; }
+#endif
+static __attribute__((unused)) int l1c_set_rx_resamp_27m(int enable) { (void)enable; return 0; }
+static __attribute__((unused)) int l1c_set_rx_nco_500k(int enable) { (void)enable; return 0; }
+static __attribute__((unused)) void l1c_restore_rx_stock(void) { g_pk_rf_cfg = 0u; }
+#endif
 
 /* Receive only: no writes to the transmitter or to the cores' reset and release registers */
 static int is_write_forbidden(uint32_t addr)
@@ -292,8 +395,9 @@ static int is_valid_nf(uint32_t nf)
     return 0;
 }
 
+#if SEARCH_HOLD_ON
 /* Let the stock search run again: it is what carries out a tune or a bw change */
-static void search_release(void)
+COLD static void search_release(void)
 {
     if (REG32(L1C_SEARCH_BR) == L1C_SEARCH_HOLD) {
         REG32(L1C_SEARCH_BR) = L1C_SEARCH_STOCK;
@@ -304,13 +408,18 @@ static void search_release(void)
 /* Hold the search, but only on the channel and bw asked for (waiting up to wait_ms for the
  * radio to get there) and only if the firmware has the word we know. Otherwise nothing is
  * written and the stream runs with pauses. */
-static int code_swap(uint32_t addr, uint32_t from, uint32_t to)
+COLD static int code_swap(uint32_t addr, uint32_t from, uint32_t to)
 {
     if (REG32(addr) != from) return 0;
     REG32(addr) = to;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     return 1;
 }
+#else
+/* Goggles N3: tune_5g_sync holds the search itself (n3_hold) */
+static void search_release(void) {}
+static __attribute__((unused)) int code_swap(uint32_t addr, uint32_t from, uint32_t to) { (void)addr; (void)from; (void)to; return 0; }
+#endif
 
 static uint32_t g_rx_on;        /* the receivers that were on in the last millisecond, a bit each */
 static uint32_t g_rx_asked;     /* requests since the search was let go */
@@ -319,7 +428,7 @@ static uint32_t g_rx_asked;     /* requests since the search was let go */
 #define WIN_PREPARED 2u
 static uint32_t g_win_old;      /* windows that have to close before one can be held */
 static struct { uint32_t was, on, still; } g_win;
-COLD static void win_watch(void)
+__attribute__((unused)) COLD static void win_watch(void)
 {
     const uint32_t t = REG32(RXDFE_TICKS(0u));
     if (t != g_win.was) { g_win.on++; g_win.still = 0u; }
@@ -327,6 +436,9 @@ COLD static void win_watch(void)
     g_win.was = t;
 }
 
+#if !SEARCH_HOLD_ON
+COLD static void search_hold(uint32_t wait_ms) { (void)wait_ms; (void)g_rx_asked; }
+#else
 COLD static void search_hold(uint32_t wait_ms)
 {
     if (REG32(L1C_SEARCH_BR) != L1C_SEARCH_STOCK) return;
@@ -349,10 +461,35 @@ COLD static void search_hold(uint32_t wait_ms)
     g_rx_asked = 0u;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
+#endif
+
+COLD static void pk_cal_align(void);
+#if TUNE_LAYOUT == 2
+/* L1C2's search changes between its two channel slots every 480 ms: held while a picture is received, free while tuning.
+ * The hold is the search's own "same slot" branch. From OpenN3Display (via tinkerglass-mod-analog#33), as is the rule when
+ * to write it: in the middle of a change it stops the L1 core for good, so only right after a channel was reached. */
+static void n3_hold(uint32_t on)
+{
+    const uint32_t from = on ? TG_TUNE_HOLD_STOCK : TG_TUNE_HOLD_OURS, to = on ? TG_TUNE_HOLD_OURS : TG_TUNE_HOLD_STOCK;
+    if (REG32(TG_TUNE_HOLD_AT) == from) REG32(TG_TUNE_HOLD_AT) = to;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+static uint32_t n3_held(void) { return REG32(TG_TUNE_HOLD_AT) == TG_TUNE_HOLD_OURS; }
+static uint32_t n3_beside(uint32_t nf) { return is_valid_nf(nf + 1u) ? nf + 1u : nf - 1u; }
+static uint32_t g_n3_nf;        /* the channel the goggles asked for: after a tune that failed the radio may be on the one beside it */
+static uint32_t n3_wanted(void) { return is_valid_nf(g_n3_nf) ? g_n3_nf : tune_cur_nf(); }
+#endif
 
 COLD static uint32_t set_bw_code(uint32_t bw)
 {
     search_release();
+#if TUNE_LAYOUT == 2
+    /* Goggles N3: the bandwidth is the high 16 bits of the scan word, for slot 1 only: slot 0 stays at 10 MHz (n3_bandwidth) */
+    const uint32_t cur = REG32(TUNE_SCAN_BW);
+    REG32(TUNE_SCAN_BW) = (cur & 0x0000ffffu) | (bw << 16);
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    return REG32(TUNE_SCAN_BW);
+#else
     uint32_t w_ab0 = (REG32(G3_SCAN_SLOT0_A) & 0x0000ffffu) | (bw << 16);
     uint32_t w_ac4 = (REG32(G3_SCAN_SLOT0_B) & 0x0000ffffu) | (bw << 16);
     uint32_t w_ac8 = (REG32(G3_SCAN_SLOT1_B) & 0x0000ffffu) | (bw << 16);
@@ -362,23 +499,49 @@ COLD static uint32_t set_bw_code(uint32_t bw)
     REG32(G3_SCAN_SLOT1_B)  = w_ac8;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     return REG32(G3_SCAN_SLOT0_A);
+#endif
 }
 
 COLD static void restore_digital_stock(void)
 {
+    seize_gate(0);
     search_release();
     l1c_restore_rx_stock();
-    REG32(G3_SCAN_SLOT0_A)  = 0x00040a00u;
-    REG32(G3_SCAN_SLOT1_A)  = 0x08560001u;
-    REG32(G3_SCAN_SLOT1_BW) = 0x00000005u;
-    REG32(G3_SCAN_SLOT0_B)  = 0x00040a00u;
-    REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
+#if TUNE_LAYOUT == 2
+    n3_hold(0u);
+    const uint32_t cur = REG32(TUNE_SCAN_BW);
+    REG32(TUNE_SCAN_BW) = (cur & 0x0000ffffu) | (5u << 16);
+    REG32(TUNE_SLOT_A)  = tune_stock[1];
+    REG32(TUNE_SLOT_BW) = tune_stock[2];
+#else
+    REG32(TUNE_SCAN_BW)   = tune_stock[0];
+    REG32(TUNE_SLOT_A)    = tune_stock[1];
+    REG32(TUNE_SLOT_BW)   = tune_stock[2];
+    REG32(TUNE_SLOT_B)    = tune_stock[3];
+    REG32(TUNE_SLOT_B_BW) = tune_stock[4];
+#endif
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
 
 COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
 {
+    seize_gate(0);
     search_release();
+#if TUNE_LAYOUT == 2
+    if (tune_cur_nf() == nf) {
+        /* there already: no change to hold after. Held, all is well; else by way of the channel next to it */
+        if (n3_held()) { if (out_ms) *out_ms = 0u; return nf; }
+        if (tune_5g_sync(n3_beside(nf), NULL) != n3_beside(nf)) { if (out_ms) *out_ms = 0u; return 0u; }
+    }
+    pk_cal_align();         /* align 5.8 GHz path modes to 2 */
+    n3_hold(0u);            /* the search is what carries out a tune */
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    const uint32_t nf0 = n3_slot0_nf(REG32(TUNE_SCAN_BW), nf, tune_cur_nf());
+    const uint32_t wait_ms = n3_tune_wait_ms(nf0 != nf);
+    REG32(TUNE_SLOT_A)  = (REG32(TUNE_SLOT_A) & 0x0000ffffu) | (nf0 << 16);
+    REG32(TUNE_SLOT_BW) = (REG32(TUNE_SLOT_BW) & 0xffff0000u) | nf;
+#else
+    const uint32_t wait_ms = 800u;
     uint32_t bw0 = REG32(G3_SCAN_SLOT0_A) & 0xffff0000u;
     uint32_t bw1 = REG32(G3_SCAN_SLOT1_B) & 0xffff0000u;
     uint32_t flg = REG32(G3_SCAN_SLOT1_A) & 0x0000ffffu;
@@ -386,16 +549,30 @@ COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     REG32(G3_SCAN_SLOT1_A) = flg | (nf << 16);
     REG32(G3_SCAN_SLOT0_B) = bw0 | nf;
     REG32(G3_SCAN_SLOT1_B) = bw1 | nf;
+#endif
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     uint32_t cur = 0u;
     uint32_t ms = 0u;
-    for (; ms < 800u; ms++) {
-        cur = REG32(L1C_RF_CUR_NF) & 0xffffu;
+    for (; ms < wait_ms; ms++) {
+        cur = tune_cur_nf();
         if (cur == nf) break;
+#if TUNE_LAYOUT == 2
+        /* again in case the search counted on at the same moment, or went to the neighbour first */
+        if (ms % 40u == 0u) REG32(TG_TUNE_SLOT_MS_AT) = n3_slot_ms((REG32(TG_TUNE_SLOT_NOW_AT) >> 8) & 0xffu);
+#endif
         VTASK_DELAY(1);
     }
+#if TUNE_LAYOUT == 2
+    if (nf0 != nf) {
+        REG32(TUNE_SLOT_A) = (REG32(TUNE_SLOT_A) & 0x0000ffffu) | (nf << 16);
+        __asm__ volatile("dsb sy\n\t" ::: "memory");
+    }
+#endif
     if (cur == nf && ms > 0u) {
         VTASK_DELAY(35); /* RFIC PLL/AGC stays muted ~15-30 ms after CUR_NF updates */
+#if TUNE_LAYOUT == 2
+        n3_hold(1u);
+#endif
     }
     if (out_ms) *out_ms = ms;
     return cur;
@@ -469,7 +646,22 @@ static ap_mrc4_t g_mrc4;
 #define QUAD_FIT(rec)      (((rec) > 5u) ? (((rec) - 5u) * 225u / 256u) & ~1u : 0u)
 #define QUAD_AP            12u
 #endif
+#if PK_N3
+/* the weights of the frame's head, which this core combines: half way from the last frame's to g_mrc4's, the CP's for the
+ * tail (ap_mrc4_frame); so the equaliser sees each step in two halves */
+static uint32_t g_mrc_wap[6];
+#endif
 static uint32_t  g_mrc_ph;
+#if PK_N3
+/* the AP's share of a combined frame in 1/256: the CP late at the end of a frame, one more, else one less. The AP also sends
+ * the USB and works out the weights, so its fixed 48 % (G3) overran the N3's ring (2026-12-20: 12 % lost) */
+static int32_t   g_mrc_dq;          /* from 64 (25 %): zero-initialised, the image has no .data */
+#define MRC_Q ((uint32_t)(64 + g_mrc_dq))     /* 25 % to start (the 4-bit combine, 2026-12-20) */
+#define MRC_AP_SHARE(take) (((take) * MRC_Q / 256u & ~63u) + 32u)
+#else
+#define MRC_AP_SHARE(take) (((take) * 12u / 25u & ~63u) + 32u)
+#define MRC_UPD_MASK 1u
+#endif
 static uint32_t  g_pk_len;       /* ring length of the current or last packed command */
 static uint8_t  g_pk_armed;     /* ring left armed by the last packed stream (IQP_F_KEEP) */
 static uint32_t g_pk_peak;      /* level of the last full frame */
@@ -491,6 +683,9 @@ static struct {
     uint32_t sub;           /* the subframe looked at last */
     uint32_t ticks[ANTENNAS];
     uint32_t x[ANTENNAS];   /* the meters as read last */
+#if PK_N3
+    uint32_t raw[ANTENNAS]; /* the same before the inner two are taken as off: what the stats report */
+#endif
     uint32_t full;          /* what a meter reads at a peak of ANT_FULL, learnt from the frames (0: not yet) */
     uint32_t comb, mate;    /* IQP_F_COMBINE: the second antenna in the mask (the best itself: none) */
     uint32_t smate, next;   /* the second antenna of the samples at the read offset; of the change pending */
@@ -503,12 +698,21 @@ static struct {
 #define ANT_FULL 1650u      /* a peak 2 dB under full scale: 2 to 3 ms later it may clip */
 
 #define DUMP_CTL(mask) (1u | (1u << 8) | ((mask) << 16))
+#if PK_N3
+/* No antenna is held back by name: one user's A3 read 3 to 15 times the others' power but decoded 7 dB worse (2026-12-20),
+ * which may be that unit only. The combination (ap_mrc4.h, AP_MRC4_WHITEN) weighs each by its own noise; the choice of
+ * one counts the antenna the viewer measured decoding worse 12 dB less (IQP_F_DOUBT): g_pk_doubt its index + 1, 0 none */
+static uint32_t g_pk_doubt;
+#define N3_OFDM_DOUBT(i) (g_pk_doubt == (uint32_t)(i) + 1u ? 4u : 0u)
+#else
+#define N3_OFDM_DOUBT(i) 0u
+#endif
 #define PK_DWELL 40u        /* ms a combined pair stays */
 /* An antenna's entry in L1C's calibration table, group 2: byte 2 its path mode (2 or 3), the start-up calibration's result
  * (read only; the gain session's static analysis and 10 radio starts, 2026-12-09) */
-#define L1C_CAL_MODE(a) (0x7120eb50u + 2u * 0x70u + (a) * 0x1cu)
+#define L1C_CAL_MODE(a) (TG_CAL_MODE_G2 + (a) * 0x1cu)
 
-static void pk_antenna_read_meters(uint32_t x[ANTENNAS])
+COLD static void pk_antenna_read_meters(uint32_t x[ANTENNAS])
 {
     for (uint32_t i = 0; i < ANTENNAS; i++) {
         const uint32_t t = REG32(RXDFE_TICKS(i));
@@ -519,12 +723,18 @@ static void pk_antenna_read_meters(uint32_t x[ANTENNAS])
         else if (!(g_pk_ant.miss & bit)) { x[i] = g_pk_ant.x[i]; g_pk_ant.miss |= bit; }
         else x[i] = 0u;
         g_pk_ant.ticks[i] = t;
+#if PK_N3
+        /* Goggles N3: only the two its stock radio runs (2 and 3, the outer ones), calibrated. The inner two have no
+         * I/Q correction (pk_cal_align): their mirror image falls on the other half of the OFDM carriers. As off */
+        g_pk_ant.raw[i] = x[i];
+        if (!((N3_OFDM_ANTS >> i) & 1u)) x[i] = 0u;
+#endif
         g_pk_ant.x[i] = x[i];
     }
     g_rx_on = (x[0] ? 1u : 0u) | (x[1] ? 2u : 0u) | (x[2] ? 4u : 0u) | (x[3] ? 8u : 0u);
 }
 
-static uint32_t pk_antenna_best(void)
+COLD static uint32_t pk_antenna_best(void)
 {
     uint32_t x[ANTENNAS];
     pk_antenna_read_meters(x);
@@ -533,7 +743,7 @@ static uint32_t pk_antenna_best(void)
 
 /* The second antenna of a combined stream: the strongest of the others that does not clip; the one it has stays until
  * another is 1.5 dB better */
-static uint32_t pk_antenna_mate(uint32_t best, uint32_t cur)
+COLD static uint32_t pk_antenna_mate(uint32_t best, uint32_t cur)
 {
     uint32_t s[ANTENNAS], pick = best;
     for (uint32_t i = 0; i < ANTENNAS; i++) {
@@ -554,7 +764,7 @@ static uint32_t pk_antenna_mask(void)
 
 /* A full frame of one antenna with this peak: what the meters read for a level, so that antenna_pick knows which
  * antennas clip. Only from levels where neither the samples' steps nor clipping bend the ratio. */
-static void pk_antenna_scale(uint32_t peak)
+COLD static void pk_antenna_scale(uint32_t peak)
 {
     const uint32_t x = g_pk_ant.x[g_pk_ant.sent];
     if (peak < 300u || peak > 1400u || x < 4096u) return;
@@ -571,11 +781,54 @@ static void pk_antenna_scale(uint32_t peak)
  * antenna is moved to mode 2 with its filter one tap later: the same delay. Into the result copy too, which the firmware
  * copies into the table again; a radio start brings the calibration back. Forced mode 2 on antenna 1 gave clean pairs
  * at once (2026-12-09). */
-#define L1C_CAL_RESULT(a) (0x73194b30u + (a) * 0x24u)  /* group 2, + 0x90 receive mode, + 0x94.. taps, + 0xb0 valid */
+#define L1C_CAL_RESULT(a) (TG_CAL_RESULT_G2 + (a) * 0x24u)  /* group 2, + 0x90 receive mode, + 0x94.. taps, + 0xb0 valid */
+#if PK_N3
+static uint32_t g_cal_st[ANTENNAS][2], g_cal_have;   /* each antenna's I/Q correction as first seen (+0xa4, +0xa8) */
+#endif
 COLD static void pk_cal_align(void)
 {
     for (uint32_t i = 0; i < ANTENNAS; i++) {
         const uint32_t e = REG32(L1C_CAL_MODE(i));
+#if PK_N3
+        /* The N3 calibrates the two antennas its stock radio uses. The other two get noise for their I/Q correction
+         * (+0x10: the imaginary, the real part, Q11), marked as valid: a mirror image as strong as the signal (analog#33,
+         * 2026-12-19). Theirs is then none at all */
+        const uint32_t iq = REG32(L1C_CAL_MODE(i) + 0x10u);
+        const int32_t im = (int16_t)(iq & 0xffffu), re = (int16_t)(iq >> 16);
+        if (!(e & 0xffffu) && (re < 1536 || re > 2560 || im < -512 || im > 512)) {
+            const uint32_t r = L1C_CAL_RESULT(i);
+            if (REG32(r + 0xb0u)) { REG32(r + 0xa4u) = 0u; REG32(r + 0xa8u) = 2048u; }
+            REG32(L1C_CAL_MODE(i) + 0x10u) = 2048u << 16;
+            g_win_old = WIN_PREPARED;
+        }
+        /* test (view.c, OPENOFDM/test.txt cal): 0x7e57ca10 no I/Q correction, 0x7e57ca11 the start-up one turned round
+         * (2 x none - it), anything else the start-up one as first seen; all four alike */
+        {
+            const uint32_t r = L1C_CAL_RESULT(i), t = REG32(0x611fff04u);
+            if (REG32(r + 0xb0u)) {
+                if (!((g_cal_have >> i) & 1u)) {
+                    g_cal_st[i][0] = REG32(r + 0xa4u);
+                    g_cal_st[i][1] = REG32(r + 0xa8u);
+                    g_cal_have |= 1u << i;
+                }
+                uint32_t im = g_cal_st[i][0], re = g_cal_st[i][1];
+                if (t == 0x7e57ca10u)      { im = 0u; re = 2048u; }
+                else if (t == 0x7e57ca11u) { im = 0u - im; re = 4096u - re; }
+                else if (t == 0x7e57ca12u) {
+                    /* the view's trim (cal=3): im, re for each antenna at 0x611fff08, a sum at +0x28; else the start-up one */
+                    uint32_t sum = t;
+                    for (uint32_t k = 0u; k < 2u * ANTENNAS; k++) sum += REG32(0x611fff08u + 4u * k);
+                    const uint32_t ti = REG32(0x611fff08u + 8u * i), tr = REG32(0x611fff0cu + 8u * i);
+                    if (sum == REG32(0x611fff28u) && tr - 1600u <= 1000u && ti + 400u <= 800u) { im = ti; re = tr; }
+                }
+                if (REG32(r + 0xa4u) != im || REG32(r + 0xa8u) != re) {
+                    REG32(r + 0xa4u) = im;
+                    REG32(r + 0xa8u) = re;
+                    g_win_old = WIN_PREPARED;
+                }
+            }
+        }
+#endif
         if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;    /* not calibrated, or mode 2 already */
         const uint32_t w1 = REG32(L1C_CAL_MODE(i) + 4u), w2 = REG32(L1C_CAL_MODE(i) + 8u);
         const int32_t c0 = (int16_t)(w1 & 0xffffu), c1 = (int16_t)(w1 >> 16), c2 = (int16_t)(w2 & 0xffffu), c3 = (int16_t)(w2 >> 16);
@@ -596,7 +849,7 @@ COLD static void pk_cal_align(void)
     }
 }
 
-static uint32_t pk_antenna_start(void)
+COLD static uint32_t pk_antenna_start(void)
 {
     if (g_pk_ant.comb || g_pk_ant.slow_ofdm) pk_cal_align();
     g_pk_ant.a.started = 0u; g_pk_ant.a.now = 2u; g_pk_ant.a.stay = 0u; g_pk_ant.a.turns = 0u;
@@ -620,7 +873,7 @@ static uint32_t pk_antenna_start(void)
 }
 
 /* wr: the write offset, sub: bytes of a subframe, len: of the ring */
-static void pk_antenna_watch(uint32_t wr, uint32_t sub, uint32_t len)
+COLD static void pk_antenna_watch(uint32_t wr, uint32_t sub, uint32_t len)
 {
     const uint32_t k = wr / sub, in = wr % sub;
     if (k == g_pk_ant.sub || in < sub / 8u || in > sub * 5u / 8u) return;
@@ -633,13 +886,14 @@ static void pk_antenna_watch(uint32_t wr, uint32_t sub, uint32_t len)
         uint32_t best = 0u;
         for (uint32_t i = 0; i < ANTENNAS; i++) {
             g_pk_ant.a.over[i] = (uint8_t)(g_pk_ant.a.hi && x[i] > g_pk_ant.a.hi ? 1u : x[i] < g_pk_ant.a.lo ? 0u : g_pk_ant.a.over[i]);
-            s[i] = g_pk_ant.a.over[i] ? (x[i] >> 14) + 1u : x[i];
+            s[i] = (g_pk_ant.a.over[i] ? (x[i] >> 14) + 1u : x[i]) >> N3_OFDM_DOUBT(i);   /* the level as the choice sees it */
             if (s[i] > s[best]) best = i;
         }
         if (g_pk_ant.dwell) g_pk_ant.dwell--;
         if (g_pk_ant.dwell && x[was]) return;
-        if (!x[best] || best == was) { g_pk_ant.ofdm_cand_ms = 0u; return; }
-        const uint32_t emergency = !x[was] || (g_pk_ant.a.over[was] && !g_pk_ant.a.over[best]) || (x[best] > x[was] * 4u);
+        if (!s[best] || best == was) { g_pk_ant.ofdm_cand_ms = 0u; return; }
+        const uint32_t emergency = !x[was] || (g_pk_ant.a.over[was] && !g_pk_ant.a.over[best]) ||
+                                   ((x[best] >> N3_OFDM_DOUBT(best)) > (x[was] >> N3_OFDM_DOUBT(was)) * 4u);
         const uint32_t better = emergency || (s[best] > s[was] * 2u);
         if (better) {
             if (best == g_pk_ant.ofdm_cand) g_pk_ant.ofdm_cand_ms++;
@@ -693,13 +947,19 @@ static void pk_dcache_all(uint32_t reg)
  * priority over R12, the hook's non-cacheable window on all of SHARERAM.
  * MPU R14: write-through no-write-allocate over CP_OUT_SLOT0/1 (0x611d0000..0x611effff,
  * subregions 5 and 6 of 512 KiB at 0x61180000) for burst L1D reads during usb_send_all. */
-static void pk_cache_regions(int on)
+COLD static void pk_cache_regions(int on)
 {
     __asm__ volatile("cpsid i" ::: "memory");
     REG32(MPU_RBAR) = 0x73200000u | 0x10u | 13u;
-    REG32(MPU_RASR) = on ? 0x130b8729u : 0u;
+    REG32(MPU_RASR) = on ? (uint32_t)TG_RING_MPU_RASR : 0u;
+#if TG_CP_LAYOUT == 2
+    /* N3: 64 KiB at 0x611f0000, subregions 0..5 (the two 24 KiB slots), not the CP's .bss and the control page */
+    REG32(MPU_RBAR) = 0x611f0000u | 0x10u | 14u;   /* the N3's seize flag is in R15 */
+    REG32(MPU_RASR) = on ? 0x1302c01fu : 0u;
+#else
     REG32(MPU_RBAR) = 0x61180000u | 0x10u | 14u;
     REG32(MPU_RASR) = on ? 0x13029f25u : 0u;
+#endif
     REG32(MPU_RNR)  = 12u;
     __asm__ volatile("dsb sy\n\tisb sy\n\tcpsie i" ::: "memory");
 }
@@ -766,6 +1026,7 @@ COLD static void pk_ring_arm(uint32_t base, uint32_t ant_mask)
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
+    seize_gate(0);
     VTASK_DELAY(2);
 
     REG32(base + 0x38u) = 0u;
@@ -790,7 +1051,7 @@ COLD static void pk_ring_arm(uint32_t base, uint32_t ant_mask)
 
     for (uint32_t w = 0; w < 100u; w++) {
         const uint32_t cur = REG32(base + 0x5cu);
-        if (cur >= PK_RING_BASE && cur < PK_RING_BASE + PK_RING_LEN) break;
+        if (cur >= PK_RING_BASE && cur < PK_RING_BASE + PK_RING_LEN) { seize_gate(1); break; }
         VTASK_DELAY(1);
     }
 }
@@ -801,6 +1062,7 @@ COLD static void pk_ring_stop(uint32_t base)
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    seize_gate(0);          /* after the dump, as OpenN3Display: O4's detector takes the receiver */
     g_pk_armed = 0u;
 }
 
@@ -894,6 +1156,7 @@ static uint32_t pk_span44_2_ofdm30(const uint32_t *src, uint32_t rounds, uint32_
     return pk;
 }
 
+#if !PK_N3
 /* OpenOFDM Wideband native RXDFE 27.000 MS/s direct IQ66 (stride 2 words = 8 bytes/sample, 16 samples -> 24 bytes = 6 words). */
 __attribute__((noinline))
 static uint32_t pk_span66_2_ofdm27(const uint32_t *src, uint32_t rounds, uint32_t shift, uint32_t *dst)
@@ -918,6 +1181,7 @@ static uint32_t pk_span66_2_ofdm27(const uint32_t *src, uint32_t rounds, uint32_
     }
     return pk;
 }
+#endif
 static uint32_t g_pk_peak2[2];  /* unused in OpenOFDM IQ44 hook */
 
 /* Four antennas (IQP_FMT_IQ8X4): the ring's 8-byte records as they are at bw=4 (stride 2), two of them averaged byte by
@@ -979,6 +1243,7 @@ static uint32_t pk_span(const uint32_t *src, uint32_t stride, uint32_t n, uint32
         for (uint32_t i = 0; i < n; i += 32u) { const uint32_t p = pk_peak8(src[i * stride], src[i * stride + 1u]); pk = p > pk ? p : pk; }
         return pk;
     }
+#if !PK_N3     /* the N3 packs IQ66 only on its second core (its radio's own 27 MS/s is off): room for the rest */
     if (fmt == IQP_FMT_IQ66_27M) {
         if (shift > IQP_SHIFT_MAX_IQ66) shift = IQP_SHIFT_MAX_IQ66;
         uint32_t pk = 0u, k = 0u;
@@ -1012,6 +1277,7 @@ static uint32_t pk_span(const uint32_t *src, uint32_t stride, uint32_t n, uint32
         }
         return pk;
     }
+#endif
     if (fmt == IQP_FMT_IQ44_30M || fmt == IQP_FMT_IQ44_27M) {
         if (shift > IQP_SHIFT_MAX_IQ44) shift = IQP_SHIFT_MAX_IQ44;
         uint32_t pk = 0u, rounds = ((uintptr_t)dst & 3u) ? 0u : n / 16u;
@@ -1178,7 +1444,14 @@ COLD static void pk_args(uint32_t *ant_mask, uint32_t *n, uint32_t flags, uint32
                                 (flags & IQP_F_OFDM27_CP) && cp_is_ready()) ? 1u : 0u;
     *hw27  = (bw == 5u && !want_mrc4 && (flags & IQP_F_OFDM27_HW) && l1c_resamp_27m_supported()) ? 1u : 0u;
     *cp_on = (!*hw27 && (flags & IQP_F_OFDM27_CP) && cp_is_ready()) ? 1u : 0u;
-    if (*hw27 || *cp_on) {
+#if PK_N3
+    /* The N3 combines four straight to 4 bits at 30.72 MS/s, one byte a record as one antenna's IQP_FMT_IQ44_30M (the
+     * goggles resample): the CP and this core share each frame. Without the CP: one antenna, the same format */
+    const uint32_t n3_mrc = want_mrc4;
+#else
+    const uint32_t n3_mrc = 0u;
+#endif
+    if ((*hw27 || *cp_on) && !n3_mrc) {
         *fmt = IQP_FMT_IQ66_27M;
         uint32_t max_n = (((CP_OUT_SLOT_MAX - (uint32_t)sizeof(struct iqp_frame_hdr)) / 3u) * 2u) & ~1u;
         if (*n > max_n) *n = max_n;
@@ -1189,7 +1462,7 @@ COLD static void pk_args(uint32_t *ant_mask, uint32_t *n, uint32_t flags, uint32
         if (want_mrc4) { *fmt = IQP_FMT_PAIR55; *n = *n > 128u ? (*n * 3u / 5u - 16u) & ~63u : 64u; }
 #endif
     } else {
-        *fmt = (flags & IQP_F_OFDM30) ? IQP_FMT_IQ44_30M :
+        *fmt = (n3_mrc || (flags & IQP_F_OFDM30)) ? IQP_FMT_IQ44_30M :
                (flags & IQP_F_OFDM20) ? IQP_FMT_IQ44_20M :
                (flags & IQP_F_IQ44) ? IQP_FMT_IQ44 :
                ((flags & IQP_F_FOUR) && *ant_mask == 0x0fu) ? IQP_FMT_IQ8X4 :
@@ -1216,10 +1489,34 @@ COLD static uint32_t pk_ring_len(uint32_t flags, uint32_t hw27)
 
 /* A fresh start: the ring stopped, then the bw code if one was asked for, then armed.
  * Only 4 (10 MHz) and 5 (20 MHz) are accepted by L1C; bw=3 and bw=6 crash/halt L1C. */
+#if TUNE_LAYOUT == 2
+/* Only slot 1 gets a bandwidth, and the search may be held on slot 0, so another one takes a tune. The byte changes while the
+ * search is on slot 0: OpenN3Display saw the L1 core stop in one of 3 to 5 changes under an open slot. Where the search does
+ * not go there nothing is changed, and the stream does not begin (n3_clean). From tinkerglass-mod-analog#33. */
+COLD static void n3_bandwidth(uint32_t bw)
+{
+    const uint32_t nf = n3_wanted();
+    if (n3_slot_bw(REG32(TUNE_SCAN_BW), 1u) == bw || !is_valid_nf(nf)) return;
+    n3_hold(0u);
+    for (uint32_t ms = 0; ((REG32(TG_TUNE_SLOT_NOW_AT) >> 8) & 0xffu) != 0u; ms++) {
+        if (ms == 600u) return;
+        if (ms % 40u == 0u) REG32(TG_TUNE_SLOT_MS_AT) = 0u;
+        VTASK_DELAY(1);
+    }
+    VTASK_DELAY(35);
+    (void)set_bw_code(bw);
+    (void)tune_5g_sync(nf, NULL);       /* n3_clean looks whether it got there */
+}
+#endif
+
 COLD static void pk_start(uint32_t base, uint32_t ant_mask, uint32_t flags, uint32_t hw27, uint32_t rf_changed)
 {
     const uint32_t bw = (flags >> 8) & 15u;
     pk_ring_stop(base);
+#if TUNE_LAYOUT == 2
+    (void)hw27; (void)rf_changed;
+    if (bw == 4u || bw == 5u) n3_bandwidth(bw);
+#else
     if (bw == 5u) {
         (void)l1c_set_rx_wideband((flags & IQP_F_WIDE_RF) != 0u);
         (void)l1c_set_rx_resamp_27m(hw27 != 0u);
@@ -1238,13 +1535,14 @@ COLD static void pk_start(uint32_t base, uint32_t ant_mask, uint32_t flags, uint
         (void)set_bw_code(bw);
         if (bw == 5u ? code_swap(L1C_RX_COUNT, L1C_RX_COUNT_STOCK, L1C_RX_COUNT_ALL)
                      : code_swap(L1C_RX_COUNT, L1C_RX_COUNT_ALL, L1C_RX_COUNT_STOCK)) g_win_old = WIN_PREPARED;
-        if (bw == 5u && REG32(L1C_SEARCH_STATE_REG) == 2u) {
+        if (TG_CAPS_WIDE && bw == 5u && REG32(L1C_SEARCH_STATE_REG) == 2u) {
             REG32(L1C_SEARCH_STATE_REG) = 1u;
             __asm__ volatile("dsb sy\n\t" ::: "memory");
         }
         g_win.on = g_win.still = 0u;
         for (uint32_t i = 0; i < (bw == 5u ? 60u : 20u); i++) { VTASK_DELAY(1); win_watch(); }
     }
+#endif
     if (flags & IQP_F_HOLD) search_hold(600u);
     pk_ring_arm(base, ant_mask);
 }
@@ -1342,18 +1640,236 @@ static void pk_spin(uint32_t from, uint32_t cycles)
 static uint32_t g_pk_tick;      /* core cycles at a tick */
 #define PK_SPINS 4u             /* short waits for one frame, then a tick: the writer may have stopped */
 
+#if PK_N3
+/* ---- Goggles N3 (tinkerglass-mod-analog#33, from analog-n3 and OpenN3Display) ---- */
+/* USB bulk IN pool widening (read in f_bulk's write on 01.00.0900: its pool calls; dev+0x98 is the pool base). Stock requests
+ * hold 2 KiB; up to 4 of them get buffers in hook .bss that take a whole frame: frames on the N3 are 16 KiB at the most. */
+#define USB_POOL_GET_N3 ((void *(*)(void *, uint32_t))TG_SYMBOLS_POOL_GET)
+#define USB_POOL_PUT_N3 ((void (*)(void *))TG_SYMBOLS_POOL_PUT)
+#define USB_N3_BIG_N    4u
+#define USB_N3_BIG_SZ   16384u
+static uint8_t g_n3_tx_big[USB_N3_BIG_N][USB_N3_BIG_SZ] __attribute__((aligned(32)));
+static uint32_t g_n3_tx_used;
+COLD static uint32_t usb_pool_widen_n3(void *dev)
+{
+    const uint32_t pbase = REG32((uintptr_t)dev + 0x98u);
+    if (pbase < 0x20000000u || pbase >= 0x62000000u || (pbase & 3u)) return 0u;
+    void *pool = (void *)(uintptr_t)(pbase + 4u);
+    uint32_t *got[8];
+    uint32_t n = 0u;
+    while (n < 8u) { uint32_t *r = (uint32_t *)USB_POOL_GET_N3(pool, 0u); if (!r) break; got[n++] = r; }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t *r = got[i];
+        if (g_n3_tx_used < USB_N3_BIG_N && r[2] == 0x800u) {
+            r[0] = (uint32_t)(uintptr_t)g_n3_tx_big[g_n3_tx_used++];
+            r[2] = USB_N3_BIG_SZ;
+        }
+        USB_POOL_PUT_N3(r);
+    }
+    return n > 0u ? 1u : 0u;
+}
+
+/* 16 B/sample half-updated 2-antenna DMA beats ([A[k],B[k-1]], [A[k],B[k]]) against clean 8 B/sample ones: the antennas'
+ * delays differ (analog-n3 detect_dual_dup2). 2: the ring does not fill, nothing to look at. */
+COLD static uint32_t pk_probe_dup2(uint32_t base)
+{
+    VTASK_DELAY(2);     /* let the 0x0c mux latch before probing the ring */
+    uint32_t off = 0u;
+    for (uint32_t i = 0; off < 4096u; i++) {
+        if (i) VTASK_DELAY(1);
+        if (i > 200u) return 2u;
+        const uint32_t at = REG32(base + 0x5cu) - PK_RING_BASE;
+        if (at < PK_RING_LEN) off = at & ~31u;
+    }
+    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)(PK_RING_BASE + off - 4096u);
+    uint32_t eq_e = 0u, eq_o = 0u, b_nz = 0u;
+    for (uint32_t k = 0u; k < 32u; k++) {
+        const uint32_t i = k << 2;
+        if (p[i + 3u] != 0u) b_nz++;
+        if (p[i + 1u] == p[i + 3u] && p[i + 2u] == p[i + 4u]) eq_e++;
+        if (p[i + 0u] == p[i + 2u] && p[i + 3u] == p[i + 5u]) eq_o++;
+    }
+    return (b_nz >= 16u && (eq_e >= 20u || eq_o >= 20u)) ? 1u : 0u;
+}
+
+static uint32_t g_pk_dup2;      /* 1: the ring has every sample twice; 2: no good start (n3_clean) */
+/* A start on the channel asked for, held, with the bandwidth, whose samples all come once; 0: not in three tries. Each try
+ * takes a new window, by way of the channel beside it. twice: only several antennas' samples can come so */
+COLD static int n3_clean(uint32_t base, uint32_t ant_mask, uint32_t flags, uint32_t twice)
+{
+    const uint32_t bw = (flags >> 8) & 15u, nf = n3_wanted();
+    for (uint32_t k = 0u; k < 3u; k++) {
+        if (k) {
+            if (is_valid_nf(nf) && tune_5g_sync(n3_beside(nf), NULL) == n3_beside(nf)) (void)tune_5g_sync(nf, NULL);
+            pk_start(base, ant_mask, flags, 0u, 0u);
+        }
+        g_pk_dup2 = twice ? pk_probe_dup2(base) : 0u;
+        if (!g_pk_dup2 && n3_held() && tune_cur_nf() == nf && ((bw != 4u && bw != 5u) || n3_slot_bw(REG32(TUNE_SCAN_BW), 1u) == bw)) return 1;
+    }
+    g_pk_dup2 |= 2u;
+    return 0;
+}
+
+COLD static void pk_refuse(void *dev, uint32_t n, uint32_t fmt)
+{
+    struct odji_rsp e = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED, IQP_STATUS(n, fmt, 0u), 0u };
+    usb_send_all(dev, (const uint8_t *)&e, sizeof e);
+}
+#endif
+
+#if TG_GAIN_LAYOUT == 2
+/* ---- The Goggles N3's gain (tinkerglass-mod-analog#33) ----
+ * The two radio chips hang on serial buses the L1 core programs when it opens a receive window, the gain of each input in a
+ * register of its own. On the N3 the L1 core's words about its window are not known, so the gain is ours from the stream's
+ * start: written here on all four, read back at every request while the search is held, and written again if lost. */
+#define RF_CHIP(i)       ((uint32_t)(i) >> 1 ^ TG_GAIN_RF_CHIP_FIRST)
+#define RF_BUS(i)        (TG_GAIN_RF_BUS + TG_GAIN_RF_BUS_STRIDE * RF_CHIP(i))
+#define RF_GAIN_REG(i)   (((i) & 1u) ? TG_GAIN_REG_ODD : TG_GAIN_REG_EVEN)
+#define N3_STEPS         44u            /* the gain table's: 0 the highest gain, 2 dB each */
+#define N3_STEP_DB       2
+#define N3_DB0           45             /* the highest step's gain in dB, with the external amplifier */
+static const uint8_t n3_gain_table[N3_STEPS] = TG_GAIN_TABLE;
+static uint32_t g_n3_asked;     /* they have asked */
+static uint32_t g_n3_again;     /* times the chip had lost our gain */
+static uint8_t g_n3_step[4];    /* the step written on each antenna */
+
+static int rf_write(uint32_t i, uint32_t word)
+{
+    const uint32_t bus = RF_BUS(i);
+    REG32(bus + TG_GAIN_RF_BUS_MODE) = TG_GAIN_RF_BUS_WRITES;
+    REG32(bus + TG_GAIN_RF_BUS_ACK) = 2u;       /* one left over would pass for this one */
+    REG32(bus + TG_GAIN_RF_BUS_WORD) = word;
+    REG32(bus + TG_GAIN_RF_BUS_GO) = (((0x52100000u + 0x1000u * RF_CHIP(i)) >> 8) << 1) | 1u;
+    for (uint32_t k = 0; k < 2000u; k++)
+        if (REG32(bus + TG_GAIN_RF_BUS_DONE) & 2u) { REG32(bus + TG_GAIN_RF_BUS_ACK) = 2u; return 1; }
+    return 0;
+}
+
+static uint32_t rf_read(uint32_t i, uint32_t reg)
+{
+    const uint32_t bus = RF_BUS(i);
+    REG32(bus + TG_GAIN_RF_BUS_MODE) = TG_GAIN_RF_BUS_READS;
+    REG32(bus + TG_GAIN_RF_BUS_ACK) = 4u;
+    REG32(bus + TG_GAIN_RF_BUS_WORD) = 0x8000u | reg;
+    REG32(bus + TG_GAIN_RF_BUS_GO) = (((0x52100000u + 0x1000u * RF_CHIP(i)) >> 8) << 1) | 1u;
+    for (uint32_t k = 0; k < 2000u && !(REG32(bus + TG_GAIN_RF_BUS_DONE) & 4u); k++) { }
+    const uint32_t v = REG32(bus + TG_GAIN_RF_BUS_VALUE) & 0xffu;
+    REG32(bus + TG_GAIN_RF_BUS_ACK) = 4u;
+    return v;
+}
+
+static uint32_t n3_gain_index(int32_t db)
+{
+    int32_t k = (N3_DB0 - db) / N3_STEP_DB;
+    if (k < 0) k = 0;
+    if (k >= (int32_t)N3_STEPS) k = N3_STEPS - 1u;
+    return (uint32_t)k;
+}
+
+/* The requested step on each antenna, the chip's page 0 first as in the L1 core's own lists. 1: a bus did not answer
+ * in three tries */
+COLD static uint32_t n3_gain_write(void)
+{
+    for (uint32_t n = 0; n < 3u; n++) {
+        uint32_t ok = 1u;
+        for (uint32_t i = 0; i < (uint32_t)TG_ANTS_COUNT; i++) {
+            if (!(i & 1u)) ok &= (uint32_t)rf_write(i, 0x7c00u);
+            ok &= (uint32_t)rf_write(i, RF_GAIN_REG(i) | n3_gain_table[g_n3_step[i]]);
+        }
+        if (ok) return 0u;
+    }
+    return 1u;
+}
+
+static int n3_gain_kept(void)
+{
+    for (uint32_t i = 0; i < (uint32_t)TG_ANTS_COUNT; i++)
+        if ((!(i & 1u) && !rf_write(i, 0x7c00u)) || rf_read(i, RF_GAIN_REG(i)) != n3_gain_table[g_n3_step[i]]) return 0;
+    return 1;
+}
+
+/* CMD_N3_GAIN: kept, and set at once while a stream is armed on a held search. Without one it waits for the next stream:
+ * the L1 core uses the bus itself while it looks for a channel */
+COLD static uint32_t n3_gain_ask(int32_t db)
+{
+    const uint8_t k = (uint8_t)n3_gain_index(db);
+    for (uint32_t i = 0; i < 4u; i++) g_n3_step[i] = k;
+    g_n3_asked = 1u;
+    if (!g_pk_armed || !n3_held()) return 0u;
+    return n3_gain_write();
+}
+
+COLD static uint32_t n3_gain_ask4(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+{
+    if (a0 >= N3_STEPS || a1 >= N3_STEPS || a2 >= N3_STEPS || a3 >= N3_STEPS) return 1u;
+    g_n3_step[0] = (uint8_t)a0;
+    g_n3_step[1] = (uint8_t)a1;
+    g_n3_step[2] = (uint8_t)a2;
+    g_n3_step[3] = (uint8_t)a3;
+    g_n3_asked = 1u;
+    if (!g_pk_armed || !n3_held()) return 0u;
+    return n3_gain_write();
+}
+
+/* At each stream request, once the search is held: a new one gets the gain, one that goes on keeps it */
+COLD static void n3_gain_look(uint32_t resumed)
+{
+    if (!g_n3_asked || !n3_held()) return;
+    if (!resumed) { (void)n3_gain_write(); return; }
+    if (n3_gain_kept()) return;
+    g_n3_again++;
+    (void)n3_gain_write();
+}
+#endif
+
+#if PK_N3
+#include "fe27_run.h"
+#endif
+
 COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_mask, uint32_t n,
                                       uint32_t flags)
 {
     const uint32_t base = get_live_dump_base();
     uint32_t fmt, stride, cp_on, hw27;
     pk_args(&ant_mask, &n, flags, &fmt, &stride, &cp_on, &hw27);
+#if PK_N3
+    g_pk_doubt = (flags & 0x80000000u) ? ((flags >> 26) & 3u) + 1u : 0u;
+#endif
+#if PK_N3
+    frames &= 0xffffu;          /* the analog mod's reader puts the picture's fields above (none from OpenOFDM's) */
+    ant_mask &= 0xffu;
+#endif
+#if PK_N3
+    if (!g_usb_wide) g_usb_wide = usb_pool_widen_n3(dev);
+#endif
     if (frames == 0u) frames = 256u;
     uint32_t cached;
     uint8_t *const buf0 = pk_buffers(flags, &cached);
-    const uint32_t frame_bytes = iqp_frame_bytes(fmt, n);
+    uint32_t frame_bytes = iqp_frame_bytes(fmt, n);
     const uint32_t mrc4 = (cp_on && (flags & IQP_F_FOUR) && ant_mask == 0x0fu) ? 1u : 0u;
     if (cp_on && frame_bytes > CP_OUT_SLOT_MAX) cp_on = 0u;
+#if PK_N3
+    const uint32_t n3m = mrc4;          /* combined at 30.72 MS/s: a record in, a byte out, no resampling here */
+    /* or on the DSP (fe27_run.h), to 27 MS/s: whole blocks of 1536 records in, 1350 samples out; n is the frame's out */
+    const uint32_t fe = n3m && g_fe.on && ((dsp_rpc_mbox_t *)(uintptr_t)DSP_MBOX_GLOBAL)->magic == DSP_RPC_MAGIC;
+    uint32_t fe_in = 0u;
+    if (fe) {
+        g_fe.six = 1u;                      /* N3 DSP path: 6+6 bits always (4+4 held the link at about -17 dB) */
+        const uint32_t nb_max = FE27_MAX_BLK66;
+        uint32_t nb = n / FE27_BLK_IN;
+        if (nb < 1u) nb = 1u;
+        if (nb > nb_max) nb = nb_max;
+        fe_in = nb * FE27_BLK_IN;
+        n = nb * FE27_BLK_OUT;
+        fmt = IQP_FMT_IQ66_27M;
+        frame_bytes = iqp_frame_bytes(fmt, n);
+    }
+#else
+    const uint32_t n3m = 0u;
+    const uint32_t fe = 0u, fe_in = 0u;
+#endif
+    const uint32_t r27 = cp_on && !n3m; /* the CP resamples to 27 MS/s */
+    const uint32_t m27 = mrc4 && !n3m;
     uint8_t *const buf_base = cp_on ? (uint8_t *)(uintptr_t)CP_OUT_SLOT0
                             : (g_pk_fast && (flags & (IQP_F_COMBINE | IQP_F_FOUR | IQP_F_OFDM20 | IQP_F_OFDM30 | IQP_F_OFDM27_HW)) && frame_bytes <= PK_FAST_LEN) ? g_pk_fast : buf0;
     const uint32_t buf_cached = (!cp_on && cached && buf_base == buf0 && !(flags & IQP_F_SLOWBUF)) ? 1u : 0u;
@@ -1387,8 +1903,16 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
             pk_antenna_read_meters(x);
             QUAD_RESET(&g_mrc4);
             g_mrc_ph = 0u;
+#if PK_N3
+            g_mrc4.fast = 1u;                                  /* new weights every frame, of half the records */
+            for (uint32_t i = 0u; i < 6u; i++) g_mrc_wap[i] = (&g_mrc4.wr01)[i];
+#endif
         }
-        pk_start(base, g_pk_ant.on ? pk_antenna_start() : ant_mask, flags, hw27, rf_changed);
+        const uint32_t ants = g_pk_ant.on ? pk_antenna_start() : ant_mask;
+        pk_start(base, ants, flags, hw27, rf_changed);
+#if PK_N3
+        if (!n3_clean(base, ants, flags, fmt == IQP_FMT_IQ8X4 || mrc4)) { pk_ring_stop(base); pk_refuse(dev, n, fmt); return; }
+#endif
         g_pk_rd = 0u;
         g_pk_shift = 99u;
         g_pk_shift_b = 99u;
@@ -1402,13 +1926,20 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
     g_mrc4.fast = (flags & IQP_F_MRC_FAST) ? 1u : 0u;
 #endif
     g_pk_armed = 1u;
+#if TG_GAIN_LAYOUT == 2
+    n3_gain_look(resumed);
+#endif
     const uint32_t spms = g_pk_sub / (4u * stride);         /* samples per millisecond */
 
     struct iqp_stats st;
     pk_stats_init(&st);
     const uint32_t t0 = XTASK_GET_TICK();
     struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED,
-                            IQP_STATUS(n, fmt, resumed) | (hw27 ? IQP_STATUS_HW27_BIT : 0u),
+                            IQP_STATUS(n, fmt, resumed) | (hw27 ? IQP_STATUS_HW27_BIT : 0u)
+#if PK_N3
+                            | (mrc4 ? IQP_STATUS_MRC_BIT : 0u)
+#endif
+                            ,
                             frames * frame_bytes + (uint32_t)sizeof(st) };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) {
         if (cp_on && !g_cp_pending_seq) ((cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR)->active_hint = 0u;
@@ -1423,10 +1954,17 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
     uint64_t cycles = 0u, usb_cycles = 0u, cp_cycles = 0u;
     uint8_t *cp_prev = (uint8_t *)0;
     uint32_t cp_slot = 0u;
+#if PK_N3
+    const uint32_t busy_max = (mrc4 && !n3m) ? 64u : 16u;
+#else
+    const uint32_t busy_max = 16u;
+#endif
+#if !PK_N3
     uint32_t mrc_upd_cnt = 0u;
     uint32_t mrc_tile[304] __attribute__((aligned(32)));
 #ifndef HOOK_PAIR
     uint32_t mrc_out_tile[100] __attribute__((aligned(32)));
+#endif
 #endif
     int ok = 1;
     while (st.frames < frames) {
@@ -1465,7 +2003,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         /* A receiver pause lies ahead: the frame that reaches it ends there, and the next
          * one says how many samples the pause swallowed. While the pause is still being
          * measured, nothing past it is read. */
-        uint32_t take = n, hold = 0u;
+        uint32_t take = fe ? fe_in : n, hold = 0u;
         if (g_pk_gw.open || g_pk_gw.pend_ms != 0u) {
             const uint32_t at = g_pk_gw.open ? g_pk_gw.pos : g_pk_gw.pend_pos;
             uint32_t d = (at >= rd) ? at - rd : at + PK_RING_LEN - rd;
@@ -1483,14 +2021,14 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
                     if (mrc4) g_mrc_ph = 0u;
                 }
             } else {
-                const uint32_t mrc_adv_p = mrc4 ? (take + QUAD_STEP(g_mrc_ph, take)) : 0u;
-                const uint32_t need_d = mrc4 ? ((mrc_adv_p + 4u) * 8u) : cp_on ? ofdm27_in_bytes(take) : n * 4u * stride;
+                const uint32_t mrc_adv_p = m27 ? (take + QUAD_STEP(g_mrc_ph, take)) : 0u;
+                const uint32_t need_d = m27 ? ((mrc_adv_p + 4u) * 8u) : r27 ? ofdm27_in_bytes(take) : (fe ? fe_in : n) * 4u * stride;
                 if (d < need_d) {
-                    if (mrc4) {
+                    if (m27) {
                         const uint32_t rec = d / 8u;
                         take = QUAD_FIT(rec);
                     } else {
-                        take = cp_on ? ((d / 8u > 4u) ? ((d / 8u - 4u) * 225u) / 256u : 0u) : (d / (4u * stride));
+                        take = r27 ? ((d / 8u > 4u) ? ((d / 8u - 4u) * 225u) / 256u : 0u) : (d / (4u * stride));
                     }
                     if (cp_on || fmt == IQP_FMT_IQ66_27M) {
                         take &= ~1u;
@@ -1510,7 +2048,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
             const uint32_t d = (g_pk_ant.at >= rd) ? g_pk_ant.at - rd : g_pk_ant.at + PK_RING_LEN - rd;
             if (d == 0u) { g_pk_ant.sent = g_pk_ant.a.now; g_pk_ant.smate = g_pk_ant.next; g_pk_ant.pending = 0u; other = 1u; }
             else {
-                const uint32_t lim = cp_on ? ((d / 8u > 4u) ? (((d / 8u - 4u) * 225u) / 256u) & ~1u : 0u) : (d / (4u * stride));
+                const uint32_t lim = r27 ? ((d / 8u > 4u) ? (((d / 8u - 4u) * 225u) / 256u) & ~1u : 0u) : (d / (4u * stride));
                 if (lim < take) take = lim;
                 if (fmt == IQP_FMT_IQ66_27M) take &= ~1u;
                 if ((cp_on || fmt == IQP_FMT_IQ66_27M) && take == 0u) {
@@ -1527,9 +2065,17 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         }
         if (cp_on || fmt == IQP_FMT_IQ66_27M) take &= ~1u;
         if (stride == 3u) take &= ~1u;
-        const uint32_t mrc_adv = mrc4 ? (take + QUAD_STEP(g_mrc_ph, take)) : 0u;
-        const uint32_t need_take = mrc4 ? ((mrc_adv + 4u) * 8u) : cp_on ? ofdm27_in_bytes(take) : (take * 4u * stride);
-        if (cp_prev && (busy > 16u || hold || avail < need_take)) {
+        const uint32_t mrc_adv = m27 ? (take + QUAD_STEP(g_mrc_ph, take)) : take;
+        const uint32_t need_take = m27 ? ((mrc_adv + 4u) * 8u) : r27 ? ofdm27_in_bytes(take) : (take * 4u * stride);
+#if PK_N3
+        /* (combined: after 16 frames too while under a quarter of the ring is unread, 1.5 ms, which a 1 ms sleep cannot
+         * overrun: the radio's other tasks get the core about as often as before, and only when behind does it wait for 64.
+         * 2026-12-20 17:22: with every 64 only, its second core stopped after 51 s) */
+        const uint32_t nap = busy > busy_max || (busy > 16u && avail < PK_RING_LEN / 4u);
+#else
+        const uint32_t nap = busy > busy_max;
+#endif
+        if (cp_prev && (nap || hold || avail < need_take)) {
             const uint32_t u0 = REG32(DWT_CYCCNT);
             const int sent = usb_send_all(dev, cp_prev, frame_bytes);
             usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - u0);
@@ -1540,7 +2086,9 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         /* When the ring never runs dry (at bw=5 when the packer is behind) the task would never sleep, and about 5.4 s
          * later the radio resets and leaves USB (measured 6 of 6 times 2026-12-08; with a sleep every 16 frames, none in
          * 45 s). */
-        if (busy > 16u) {
+        /* (N3, four antennas combined: every 16 frames was 6.5 ms, in which the 5 % to spare made up 0.35 ms of the sleep's
+         * up to 1 ms, and the ring overran: 3.4 % lost (2026-12-20 17:14). Every 64, 26 ms: about 1.4 ms made up) */
+        if (nap) {
             busy = 0u;
             VTASK_DELAY(1);
             g_pk_tick = REG32(DWT_CYCCNT);
@@ -1552,7 +2100,12 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
              * always: without any delay the radio restarts after 5 s (measured), its other tasks need the core too. */
             const uint32_t left = (((need_take - (hold ? 0u : avail)) >> 6) * g_pk_gw.c4k) >> 6;
             const uint32_t tick = g_pk_gw.cpt - (now - g_pk_tick) % g_pk_gw.cpt;       /* cycles until the next one */
-            if (hold || spins >= PK_SPINS || left > g_pk_gw.cpt * 3u / 8u || (tick >= left && tick - left < g_pk_gw.cpt / PK_LATE)) {
+            /* N3, four combined (as PR #33's analog stream): asleep whenever the tick comes before the data, or less than 1/5 of
+             * one after it, and at least every 4th tick: the radio's other tasks on this core need a few percent of it all the
+             * time, or its second core is declared dead (the freezes after 10 to 90 s, 2026-12-20) */
+            const uint32_t sleep_now = n3m ? (tick < left + g_pk_gw.cpt / PK_LATE || now - g_pk_tick > 4u * g_pk_gw.cpt)
+                                           : (tick >= left && tick - left < g_pk_gw.cpt / PK_LATE);
+            if (hold || spins >= PK_SPINS || left > g_pk_gw.cpt * 3u / 8u || sleep_now) {
                 spins = 0u;
                 busy = 0u;
                 VTASK_DELAY(1);
@@ -1572,6 +2125,144 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         struct iqp_frame_hdr *fh = (struct iqp_frame_hdr *)buf;
         const uint32_t shift_max = (fmt == IQP_FMT_IQ66_27M) ? IQP_SHIFT_MAX_IQ66
                                  : (fmt == IQP_FMT_IQ88_27M) ? IQP_SHIFT_MAX_IQ88 : IQP_SHIFT_MAX_IQ44;
+#if PK_N3
+        if (fe) {
+            /* The DSP front end: started for the frame's whole blocks, then (while it works) the level and the next weights
+             * here and the last frame to USB, then each block's slot packed as it comes. A block not whole before a pause
+             * is skipped (the records said lost); a failure ends the stream and the next one is the path below */
+            const uint32_t c0 = REG32(DWT_CYCCNT);
+            const uint32_t *const ring = (const uint32_t *)(uintptr_t)PK_RING_BASE;
+            const uint32_t nb = take / FE27_BLK_IN;
+            if (nb == 0u || (rd & 15u)) {
+                const uint32_t skip = (rd & 15u) ? 1u : take;
+                rd = (rd + skip * 8u) % PK_RING_LEN;
+                lost += skip;
+                other = 1u;
+                continue;
+            }
+            const uint32_t tin = nb * FE27_BLK_IN, tout = nb * FE27_BLK_OUT;
+            if (shift > shift_max) shift = 8u;              /* (6+6 bits: from there to its own, as 4+4) */
+            /* (its parts, measured 2026-12-21: DSP writes 0.15, cache 0.18, level 1.66, weights 2.12 cycles a sample;
+             * their timers gave their room to the 6+6-bit pack: s[] stays 0) */
+            if (cached) {
+                const uint32_t bytes = tin * 8u, first = PK_RING_LEN - rd < bytes ? PK_RING_LEN - rd : bytes;
+                pk_dcache_invalidate(PK_RING_BASE + rd, first);
+                if (first < bytes) pk_dcache_invalidate(PK_RING_BASE, bytes - first);
+            }
+            if (!fe27_start(PK_RING_BASE, PK_RING_LEN, rd, nb, &g_mrc4, shift)) { fe27_fail(); ok = 0; break; }
+            uint32_t peak = fe27_level(&g_mrc4.wr01, ring, PK_RING_LEN, rd, tin);
+            ap_mrc4_frame(&g_mrc4, ring, PK_RING_LEN, rd, tin - 3u, !other, g_mrc_wap);
+            other = 0u;
+            int sent = 0;
+            const uint32_t u0 = REG32(DWT_CYCCNT);
+            g_fe_stats.c[0] += (uint32_t)(u0 - c0) >> 4;
+            g_fe_stats.frames++;
+            if (cp_prev) {
+                sent = usb_send_all(dev, cp_prev, frame_bytes);
+                usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - u0);
+                cp_prev = (uint8_t *)0;
+            }
+            g_fe_stats.c[1] += (uint32_t)(REG32(DWT_CYCCNT) - u0) >> 4;
+            const uint32_t limit = 2u * g_pk_gw.cpt;      /* 2 ms for a block of 50 us */
+            uint32_t good = 1u;     /* (after a USB error too: the DSP ends its op, in step with this core) */
+            fe27_words_begin(buf + sizeof(*fh));
+            for (uint32_t b = 0u; good && b < nb; b++)       /* a block: 2025 bytes of 6+6 bits, one after the other */
+                good = fe27_block(limit);
+            fe27_words_end();
+            if (good) good = fe27_end(limit);
+            if (!good) fe27_fail();
+            if (!good || sent < 0) { ok = 0; break; }
+            cycles += (uint32_t)(REG32(DWT_CYCCNT) - c0);
+            rd = (rd + tin * 8u) % PK_RING_LEN;
+            if (tin < 1024u) peak = g_pk_peak;
+            else             g_pk_peak = peak;
+            fh->magic = IQP_MAGIC;
+            fh->seq   = g_pk_seq++;
+            fh->fmt   = (uint8_t)(fmt | (gap ? IQP_FMT_PAUSE : 0u) | (g_mrc4.ref << 4));
+            fh->shift = (uint8_t)shift;
+            fh->n     = (uint16_t)tout;
+            const uint32_t hdr_peak = g_mrc4.have ? g_mrc4.rf_peak : peak >> 3;
+            fh->peak  = (uint16_t)(hdr_peak > 0xffffu ? 0xffffu : hdr_peak);
+            fh->lost  = ((lost + gap) * 225u) / 256u;   /* at 27 MS/s */
+            st.lost   += lost;
+            st.paused += gap;
+            lost = 0u;
+            gap  = 0u;
+            /* 6+6 bits: the peak (of one record in 32, about 3.3 sigma) taken half again: iqp_pick_shift's IQ66 window, set
+             * for the Goggles 3's peak of every 16th sample, then keeps sigma at 3.6..11 steps of 32 with its hysteresis (SQNR
+             * 22 dB and up; at the top the clip at 2.8 sigma, 0.5 % of the samples), not up to 16 (clipped at 2 sigma). */
+            shift = iqp_pick_shift(fmt, g_fe.six ? peak + (peak >> 1) : peak, shift);
+            cp_prev = buf;
+            cp_slot ^= 1u;
+            st.frames++;
+            st.samples += tout;
+            g_fe_stats.samples += tout;
+            continue;
+        }
+        if (n3m) {
+            /* Four combined to 4 bits at 30.72 MS/s: the CP the frame's tail, this core its head (MRC_AP_SHARE, which moves so
+             * that both end together) and the level; then the last frame to USB while the CP still works */
+            const uint32_t c0 = REG32(DWT_CYCCNT);
+            const uint32_t *const ring = (const uint32_t *)(uintptr_t)PK_RING_BASE;
+            if (shift > IQP_SHIFT_MAX_IQ44) shift = 8u;
+            uint32_t n_ap = (take >= 256u) ? MRC_AP_SHARE(take) : 0u;
+            if (n_ap >= take) n_ap = 0u;
+            cp_ctrl_t *const cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+            cp->mrc_w[0] = g_mrc4.wr01;
+            cp->mrc_w[1] = g_mrc4.wr23;
+            cp->mrc_w[2] = g_mrc4.wi01;
+            cp->mrc_w[3] = g_mrc4.wi23;
+            cp->mrc_w[4] = g_mrc4.nwi01;
+            cp->mrc_w[5] = g_mrc4.nwi23;
+            const uint32_t seq = cp_start_job(CP_OP_MRC4_IQ44, 0u, PK_RING_BASE, PK_RING_LEN, (rd + n_ap * 8u) % PK_RING_LEN,
+                                              (uint32_t)(uintptr_t)(buf + sizeof(*fh) + n_ap), take - n_ap, shift, 1u);
+            if (!seq) { ok = 0; break; }
+            if (cached) pk_dcache_all(SCB_DCISW);
+            if (n_ap) ap_mrc4_iq44_ring(g_mrc_wap, shift, ring, PK_RING_LEN, rd, n_ap, buf + sizeof(*fh));
+            uint32_t peak = ap_mrc4_level(&g_mrc4.wr01, ring, PK_RING_LEN, rd, take);
+            /* the next frame's weights, every frame: from this one's second half (the covariance a running mean,
+             * AP_MRC4_AVG), and the head's half way there; after a jump of the ring the new ones alone. 3 records short of
+             * the frame's end: ap_mrc4_frame reads 3 on, for a resampler that this path does not have */
+            if (take >= 256u) ap_mrc4_frame(&g_mrc4, ring, PK_RING_LEN, rd, take - 3u, !other, g_mrc_wap);
+            other = 0u;
+            cycles += (uint32_t)(REG32(DWT_CYCCNT) - c0);
+
+            int sent = 0;
+            if (cp_prev) {
+                const uint32_t u0 = REG32(DWT_CYCCNT);
+                sent = usb_send_all(dev, cp_prev, frame_bytes);
+                usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - u0);
+                cp_prev = (uint8_t *)0;
+            }
+            if (cp->done_seq != seq) { if (g_mrc_dq < 136) g_mrc_dq++; }
+            else if (g_mrc_dq > -32) g_mrc_dq--;
+            if (!cp_wait_job(seq) || sent < 0) { ok = 0; break; }
+            cp_cycles += cp->last_cycles;
+
+            rd = (rd + take * 8u) % PK_RING_LEN;
+            if (take < 1024u) peak = g_pk_peak;
+            else              g_pk_peak = peak;
+            fh->magic = IQP_MAGIC;
+            fh->seq   = g_pk_seq++;
+            fh->fmt   = (uint8_t)(fmt | (gap ? IQP_FMT_PAUSE : 0u) | (g_mrc4.ref << 4));
+            fh->shift = (uint8_t)shift;
+            fh->n     = (uint16_t)take;
+            /* the level the gain goes by: the antennas' own, on one antenna's scale (the sum's is the shift's) */
+            const uint32_t hdr_peak = g_mrc4.have ? g_mrc4.rf_peak : peak >> 3;
+            fh->peak  = (uint16_t)(hdr_peak > 0xffffu ? 0xffffu : hdr_peak);
+            fh->lost  = lost + gap;
+            st.lost   += lost;
+            st.paused += gap;
+            lost = 0u;
+            gap  = 0u;
+            shift = iqp_pick_shift(IQP_FMT_IQ44_30M, peak, shift);
+            cp_prev = buf;
+            cp_slot ^= 1u;
+            st.frames++;
+            st.samples += take;
+            continue;
+        }
+#else
         if (mrc4) {
             const uint32_t c0 = REG32(DWT_CYCCNT);
             if (cached) pk_dcache_all(SCB_DCISW);
@@ -1672,6 +2363,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
             st.samples += take;
             continue;
         }
+#endif
         if (shift > shift_max) {
             /* first frame after arming: no previous frame to take the level from */
             if (cached) pk_dcache_invalidate(PK_RING_BASE, PK_RING_LEN);
@@ -1782,12 +2474,33 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
     st.usb_cycles_hi = (uint32_t)(usb_cycles >> 32);
     st.cp_cycles_lo  = (uint32_t)cp_cycles;
     st.cp_cycles_hi  = (uint32_t)(cp_cycles >> 32);
+    st.cycles_per_tick = g_pk_gw.cpt;
+#if PK_N3
+    st.align = g_pk_dup2;
+#if PK_N3
+    st.align |= MRC_Q << 24;      /* bits 24..31: the AP's share of a combined frame, 1/256 */
+#endif
+    for (uint32_t i = 0; i < ANTENNAS; i++) st.align |= (REG32(L1C_CAL_MODE(i)) >> 16 & 15u) << (4u + 4u * i);
+#if TG_GAIN_LAYOUT == 2
+    st.gain_again = g_n3_again;
+#endif
+#if AP_MRC4_WHITEN
+    st.mrc_w = (g_mrc4.out | g_mrc4.clip_early) & 0x0fu;
+    for (uint32_t i = 0u; i < 21u; i++) { st.iqs[i] = g_ap_iqs[i]; g_ap_iqs[i] = 0; }
+#else
+    st.mrc_w = g_mrc4.out & 0x0fu;
+#endif
+#endif
     if (ok) {
         if (!g_pk_ant.on) {
             uint32_t x[ANTENNAS];
             pk_antenna_read_meters(x);
         }
+#if PK_N3
+        for (uint32_t i = 0u; i < 4u; i++) st.ant_pwr[i] = g_pk_ant.raw[i];
+#else
         for (uint32_t i = 0u; i < 4u; i++) st.ant_pwr[i] = g_pk_ant.x[i];
+#endif
         /* frames the receiver still expects are not coming if we bailed out; the stats
          * trailer is only meaningful after a complete stream */
         usb_send_all(dev, (const uint8_t *)&st, sizeof(st));
@@ -1813,6 +2526,7 @@ COLD static int usb_send_all(void *dev, const uint8_t *src, uint32_t len)
     return (int)sent;
 }
 
+#if !PK_N3
 /* The USB driver sends usb0bulk10's IN data from a pool of five 2 KiB buffers, one transfer and one
  * zero-length packet per buffer, each with an interrupt: about 31 MB/s. Pointed at bigger buffers in
  * LK SRAM nobody uses, the same writes go out in 32 KiB transfers: 94 MB/s with 8 KiB frames, measured
@@ -1845,6 +2559,7 @@ COLD static uint32_t usb_pool_widen(void)
     }
     return 1u;
 }
+#endif
 
 #ifdef HOOK_RAW_TEST
 /* ==== Raw ring test: -DHOOK_RAW_TEST builds it in place of the packed stream (both do not fit) ====
@@ -1861,7 +2576,7 @@ struct raw_stats {
     uint32_t ring_lo, ring_hi, slot0, slot1b, cur_nf, rx_ticks2, rx_ticks3, spare;
 };
 
-static void raw_test(void *dev, uint32_t windows, uint32_t ant_mask, uint32_t flags, uint32_t win)
+COLD static void raw_test(void *dev, uint32_t windows, uint32_t ant_mask, uint32_t flags, uint32_t win)
 {
     const uint32_t base = get_live_dump_base();
     struct raw_stats st;
@@ -1950,9 +2665,12 @@ static void raw_test(void *dev, uint32_t windows, uint32_t ant_mask, uint32_t fl
 }
 #endif
 
-/* ---- Clean-room CEVA-XC Radio DSP helpers (receive DSP only) ---- */
+#if TG_CAPS_S2 || PK_N3
+/* ---- Clean-room CEVA-XC Radio DSP helpers (receive DSP only; Goggles 3 addresses, contract.json caps.s2).
+ * The N3 has the boot and RPC commands too (not the on-chip engines): its DSP is reset through L1C (n3_dsp_boot.h). ---- */
 static uint32_t g_dsp_boot_cyc;
 
+#if !PK_N3
 COLD static void dsp_spin(uint32_t n)
 {
     for (volatile uint32_t i = 0u; i < n; i++) __asm__ volatile("nop");
@@ -1979,6 +2697,7 @@ COLD static void dsp_clk_init(void)
     REG32(DSP_PMU_CLK_SEL)    = 0x00c00080u;
     REG32(DSP_PMU_UNLOCK_REG) = 0u;
 }
+#endif
 
 COLD static int dsp_stage_range_ok(uint32_t addr, uint32_t len)
 {
@@ -1990,6 +2709,60 @@ COLD static int dsp_stage_range_ok(uint32_t addr, uint32_t len)
     if (addr >= DSP_DMEM_GLOBAL && end <= DSP_DMEM_GLOBAL + DSP_DMEM_SIZE) return 1;
     return 0;
 }
+
+#if PK_N3
+#include "n3_dsp_boot.h"
+
+/* The N3's boot (DSP_CTL_BOOT): no halt and no clock setup from this core, the DSP runs at stock's clock.
+ * method 0: through the L1C trampoline (n3_dsp_boot.h); method 2: the Goggles 3's register sequence from this core,
+ * once, as a fallback the view asks for separately (it may hang the radio; a restart undoes it).
+ * *diag: bits 0-7 trampoline calls seen (max 255), 8-15 boots it did, 16-23 the step it ended at (1 = not fw 0900,
+ * 2 = no magic, 3 = magic), 24-31 the method + 1. */
+COLD static int dsp_boot_n3(uint32_t base, uint32_t method, uint32_t *boot_cyc_out, uint32_t *diag)
+{
+    dsp_rpc_mbox_t *const mb = (dsp_rpc_mbox_t *)(uintptr_t)DSP_MBOX_GLOBAL;
+    const uint32_t m = (method == 2u) ? 2u : 0u;
+    uint32_t calls = 0u, boots = 0u, step = 2u;
+    pk_ring_stop(base);
+    pk_cycle_counter_start();
+    const uint32_t hw = REG32(N3_DSP_HOOK_ADDR);
+    if (hw != N3_DSP_HOOK_ORIG && hw != N3_DSP_HOOK_PATCH) {
+        *diag = ((m + 1u) << 24) | (1u << 16);
+        return -1;
+    }
+    mb->magic  = 0u;
+    mb->cmd_op = 0u;
+    mb->status = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t t0 = REG32(DWT_CYCCNT);
+    /* method 2 (the Goggles 3's resets from this core) is gone: never needed, it might hang the radio, and its room went
+     * to the 6+6-bit pack (2026-12-21). It answers "no answer" */
+    if (m == 0u) {
+        for (uint32_t i = 0u; i < N3_DSP_TRAMP_WORDS; i++) REG32(N3_DSP_TRAMP_ADDR + 4u * i) = n3_dsp_tramp[i];
+        REG32(N3_DSP_TRIG_ADDR) = 0u;
+        __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
+        const uint32_t c0 = REG32(N3_DSP_TICK_ADDR), b0 = REG32(N3_DSP_BOOTS_ADDR);
+        REG32(N3_DSP_HOOK_ADDR) = N3_DSP_HOOK_PATCH;
+        __asm__ volatile("dsb sy" ::: "memory");
+        REG32(N3_DSP_TRIG_ADDR) = DSP_BOOT_ADDR;
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (uint32_t t = 0u; t < 300u && mb->magic != DSP_RPC_MAGIC; t++) VTASK_DELAY(1);
+        REG32(N3_DSP_TRIG_ADDR) = 0u;                 /* not pulsed yet: it must not fire later */
+        REG32(N3_DSP_HOOK_ADDR) = N3_DSP_HOOK_ORIG;   /* the stock call again; the trampoline stays unused in RAM */
+        __asm__ volatile("dsb sy" ::: "memory");
+        calls = REG32(N3_DSP_TICK_ADDR) - c0;
+        boots = REG32(N3_DSP_BOOTS_ADDR) - b0;
+    }
+    const uint32_t dt = REG32(DWT_CYCCNT) - t0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const int ok = (mb->magic == DSP_RPC_MAGIC);
+    if (ok) step = 3u;
+    g_dsp_boot_cyc = dt;
+    if (boot_cyc_out) *boot_cyc_out = dt;
+    *diag = ((m + 1u) << 24) | (step << 16) | ((boots > 255u ? 255u : boots) << 8) | (calls > 255u ? 255u : calls);
+    return ok ? 0 : -1;
+}
+#else
 
 COLD static int dsp_boot_clean(uint32_t base, uint32_t *boot_cyc_out)
 {
@@ -2023,6 +2796,7 @@ COLD static int dsp_boot_clean(uint32_t base, uint32_t *boot_cyc_out)
     if (boot_cyc_out) *boot_cyc_out = dt;
     return (mb->magic == DSP_RPC_MAGIC) ? 0 : -1;
 }
+#endif
 
 COLD static int dsp_rpc_call(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
                              uint32_t a3, uint32_t a4, uint32_t *exec_cyc_out)
@@ -2046,6 +2820,8 @@ COLD static int dsp_rpc_call(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
     return (mb->status == DSP_RPC_STATUS_OK) ? 0 : -4;
 }
 
+#endif
+
 COLD static void send_rsp(void *dev, uint32_t cmd, uint32_t status,
                           const void *payload, uint32_t len)
 {
@@ -2065,7 +2841,9 @@ static void odji_sdr_task_big(void *arg)
 {
     uint8_t fast[PK_FAST_LEN] __attribute__((aligned(32)));
     if (((uintptr_t)fast >> 20) == 0x200u) g_pk_fast = fast;
+#if !PK_N3
     REG32(0x6117fff4u) = (uint32_t)(uintptr_t)fast;     /* test: where it went */
+#endif
     odji_sdr_task(arg);
 }
 
@@ -2103,7 +2881,9 @@ COLD static void odji_sdr_task(void *arg)
         if (req->magic != ODJI_MAGIC) {
             continue;
         }
+#if !PK_N3
         if (!g_usb_wide) g_usb_wide = usb_pool_widen();
+#endif
 
         switch (req->cmd) {
         case CMD_PING: {
@@ -2117,7 +2897,7 @@ COLD static void odji_sdr_task(void *arg)
             info[5] = REG32(0x5200c000u);
             info[6] = base;
             info[7] = g_usb_wide;
-            send_rsp(opened, CMD_PING, 0u, info, sizeof(info));
+            send_rsp(opened, CMD_PING, IQP_PROTO, info, sizeof(info));
             break;
         }
         case CMD_READ_MEM: {
@@ -2150,6 +2930,9 @@ COLD static void odji_sdr_task(void *arg)
                 break;
             }
             uint32_t ms = 0u;
+#if TUNE_LAYOUT == 2
+            g_n3_nf = nf;
+#endif
             uint32_t cur = tune_5g_sync(nf, &ms);
             uint32_t res[2] = { cur, ms };
             send_rsp(opened, CMD_TUNE_5G, (cur == nf) ? 0u : 0xe0000003u, res, sizeof(res));
@@ -2166,12 +2949,21 @@ COLD static void odji_sdr_task(void *arg)
             break;
         }
 #endif
+#if TG_GAIN_LAYOUT == 2
+        case CMD_N3_GAIN:
+            send_rsp(opened, CMD_N3_GAIN, n3_gain_ask((int32_t)req->a0), NULL, 0u);
+            break;
+        case CMD_N3_GAIN4:
+            send_rsp(opened, CMD_N3_GAIN4, n3_gain_ask4(req->a0, req->a1, req->a2, req->a3), NULL, 0u);
+            break;
+#endif
         case CMD_RESTORE_DIGITAL: {
             restore_digital_stock();
             uint32_t ok = REG32(G3_SCAN_SLOT0_A);
             send_rsp(opened, CMD_RESTORE_DIGITAL, 0u, &ok, 4u);
             break;
         }
+#if TG_CAPS_S2 || PK_N3
         case CMD_DSP_STAGE: {
             const uint32_t addr = req->a0;
             const uint32_t len  = req->a1;
@@ -2193,8 +2985,14 @@ COLD static void odji_sdr_task(void *arg)
             if (req->a0 == DSP_CTL_STATUS) {
                 r.w0 = mb->magic; r.w1 = mb->status; r.cycles = g_dsp_boot_cyc; r.a4 = mb->a4;
             } else if (req->a0 == DSP_CTL_BOOT) {
+#if PK_N3
+                uint32_t diag = 0u;
+                const int rc = dsp_boot_n3(get_live_dump_base(), req->a1, &r.cycles, &diag);
+                r.w0 = mb->magic; r.w1 = mb->status; r.a4 = diag;   /* the N3: how the boot went (dsp_boot_n3) */
+#else
                 const int rc = dsp_boot_clean(get_live_dump_base(), &r.cycles);
                 r.w0 = mb->magic; r.w1 = mb->status; r.a4 = mb->a4;
+#endif
                 if (rc != 0) st = 0xe0000011u;
             } else if (req->a0 == DSP_CTL_RPC) {
                 uint32_t a2 = 0u, a3 = 0u, a4 = 0u;
@@ -2205,8 +3003,25 @@ COLD static void odji_sdr_task(void *arg)
                 const int rc = dsp_rpc_call(req->a1, req->a2, req->a3, a2, a3, a4, &r.cycles);
                 r.w0 = (uint32_t)rc; r.w1 = mb->status; r.a4 = mb->a4;
                 if (rc != 0) st = 0xe0000020u | (uint32_t)(-rc);
+#if PK_N3
+            } else if (req->a0 == DSP_CTL_FE27) {
+                if (req->a1 < 2u) {
+                    fe27_reset();
+                    g_fe.on = (req->a1 == 1u && mb->magic == DSP_RPC_MAGIC && mb->cmd_op == 0u) ? 1u : 0u;
+                    g_fe.frames = g_fe.why = g_fe.wait_max = 0u;
+                    for (uint32_t k = 0u; k < sizeof g_fe_stats / 4u; k++)       /* no memset in this image */
+                        ((volatile uint32_t *)&g_fe_stats)[k] = 0u;
+                    g_fe_stats.magic = FE27_STATS_MAGIC;
+                    if (req->a1 == 1u && !g_fe.on) st = 0xe0000013u;
+                }
+                /* a4: where the view reads fe27_stats_t */
+                r.w0 = g_fe.on | g_fe.why << 8 | g_fe.fails << 16; r.w1 = g_fe.frames; r.cycles = g_fe.wait_max;
+                r.a4 = (uint32_t)(uintptr_t)&g_fe_stats;
+#endif
             } else if (req->a0 == DSP_CTL_HALT) {
-                dsp_halt();
+#if !PK_N3
+                dsp_halt();                             /* the N3: no reset from this core; a radio reset stops it */
+#endif
                 mb->magic = 0u;
                 __asm__ volatile("dsb sy" ::: "memory");
             } else {
@@ -2215,6 +3030,7 @@ COLD static void odji_sdr_task(void *arg)
             send_rsp(opened, CMD_DSP_CTL, st, &r, sizeof(r));
             break;
         }
+#endif
         default:
             send_rsp(opened, req->cmd, 0xdead0001u, NULL, 0u);
             break;

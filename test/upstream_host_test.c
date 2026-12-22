@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* "DSP 4 antennas (upstream)", earlynerd's firmware of 67d9f44: its packets carry the share on the axes (flag 0x20), which
- * the view reads for this engine only (ofdm_dsp_set_upstream); for ours the flag and that field change nothing.
- * cc -Wall -Wextra -Iview -Igen -o t test/upstream_host_test.c view/ofdm_datalink.c view/ofdm_tables.c -lm && ./t */
+/* "DSP 4 antennas (upstream)", earlynerd's firmware of 67d9f44, and ours of e607670 (ant4/): their packets carry the share on
+ * the axes (flag 0x20), which the view reads. With ours (the flag without ofdm_dsp_set_upstream) the limits of his e607670
+ * apply (BAD_SYM_PIL, BAD_SEQ_PIL); the pictures of a good signal are the same.
+ * cc -Wall -Wextra -Iview -Igen -o t test/upstream_host_test.c view/ofdm_datalink.c view/ofdm_tables.c view/ofdm_blocks.c -lm && ./t */
 #include "../view/ofdm_rx_dsp.c"
 #include <stdio.h>
 
@@ -107,12 +108,14 @@ int main(void) {
      * symbols were worse than -13 dB; with upstream's -10.7 dB while the sequences are known it comes */
     run((what_t){ .weak = 1 });
     CHECK(!came[AT] && came[AT - 1] && came[AT + 1]);
-    run((what_t){ .weak = 1, .axes = 1 });
-    CHECK(!came[AT]);
+    run((what_t){ .weak = 1, .axes = 1 });                  /* ours of e607670: -9.4 dB while the sequences are known */
+    CHECK(came[AT] && !wrong[AT] && came[AT - 1] && came[AT + 1]);
     run((what_t){ .weak = 1, .axes = 1, .upstream = 1 });
     CHECK(came[AT] && !wrong[AT] && came[AT - 1] && came[AT + 1]);
     setenv("OFDM_SEQ", "0", 1);                             /* without the sequences: as before */
     run((what_t){ .weak = 1, .axes = 1, .upstream = 1 });
+    CHECK(!came[AT]);
+    run((what_t){ .weak = 1, .axes = 1 });                  /* ours: -11.9 dB on schedule, worse than that at -11.5 dB */
     CHECK(!came[AT]);
     printf(fails ? "%d FAILED\n" : "upstream_host: ok\n", fails);
     return fails != 0;

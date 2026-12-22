@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /* DJI's HAL as PC Display uses it (mods/pcdisplay/bridge/dispout.c and hwdec.c, which say where
  * each offset comes from), reduced to one NV12 plane fed from the CPU. */
+#include "../gen/tg_open_ofdm_contract.h"
 #include "screen.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -23,6 +24,14 @@
 #define PLANE_MS    200
 #define PLANE_TRIES 125                 /* 25 s */
 #define BUFS    5
+
+#ifdef __aarch64__
+#define LINE_OUT(p)  __asm__ volatile("dc cvac, %0" :: "r"(p))
+#define LINES_DONE() __asm__ volatile("dsb sy")
+#else                                   /* the host's tests */
+#define LINE_OUT(p)  (void)(p)
+#define LINES_DONE() (void)0
+#endif
 
 #define FRM_SIZE 0x330
 #define U32(p, o) (*(uint32_t *)((uint8_t *)(p) + (o)))
@@ -82,7 +91,12 @@ static struct {
     double given;                       /* the last one that we gave it */
     int lease;
     volatile int own;                   /* the panel has, or may have, a timing of ours: never leave it so */
-} S = { .mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1 };
+    int img_h;                          /* the picture's height, for the plane's place */
+    volatile int away;                  /* DJI's camera view has the screen (screen_away): nothing reaches the panel */
+    pthread_rwlock_t hw;                /* the plane: held to use it, written to give it up or take it */
+    pthread_mutex_t panel_mu;           /* the panel's timing: one at a time (screen_panel_begin) */
+} S = { .mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1, .plane = -1, .hw = PTHREAD_RWLOCK_INITIALIZER,
+        .panel_mu = PTHREAD_MUTEX_INITIALIZER };
 static int g_hal_init = 0;
 
 static int load(void) {
@@ -138,8 +152,13 @@ static int lease_take(void) {
         char line[64];
         memset(line, ' ', sizeof line);
         /* Overlay mode: keep GUI plane transparent except active popups/overlay HUD, and claim BACK/UP/DOWN */
+#if TG_CAPS_REC_KEY /* the N3 has no Record button: OK is ours (view.c) */
+        int n = snprintf(line, sizeof line, "%d alpha=255 keys=%d,%d,%d,%d",
+                         (int)getpid(), TG_KEY_BACK_CODE, TG_KEY_UP_CODE, TG_KEY_DOWN_CODE, TG_KEY_OK_CODE);
+#else
         int n = snprintf(line, sizeof line, "%d alpha=255 keys=%d,%d,%d",
                          (int)getpid(), TG_KEY_BACK_CODE, TG_KEY_UP_CODE, TG_KEY_DOWN_CODE);
+#endif
         line[n] = ' '; line[sizeof line - 1] = '\n';
         if (ftruncate(fd, 0) < 0 || pwrite(fd, line, sizeof line, 0) < 0) { close(fd); return -1; }
         for (int i = 0; i < 50; i++) {
@@ -231,14 +250,14 @@ static int make_buffers(int w, int h) {
 
 /* kHz; pixels: shown, sync from, to, all; skew; rows: the same; flags */
 enum { T_WORDS = 13, T_H = 4, T_VSYNC = 7, T_VSYNC_END = 8, T_V = 9 };
-static const uint32_t NTSC[T_WORDS] = { 237600, 1920, 2040, 2084, 3465, 0, 1080, 1128, 1130, 1144, 0, 0, 0 };
+static const uint32_t NTSC[T_WORDS] = TG_PANEL_WORDS;
 
-/* Blank rows are added before the sync: from there to the first row shown it stays 16 */
+/* Blank rows are added before the sync: from there to the first row shown it stays TG_PANEL_BLANK */
 static int timing_set(int h, int v) {
     uint32_t w[64] = { 0 };
     memcpy(w, NTSC, sizeof NTSC);
     w[T_H] = (uint32_t)h; w[T_V] = (uint32_t)v;
-    w[T_VSYNC] = (uint32_t)v - 16; w[T_VSYNC_END] = (uint32_t)v - 14;
+    w[T_VSYNC] = (uint32_t)v - TG_PANEL_BLANK; w[T_VSYNC_END] = (uint32_t)v - TG_PANEL_BLANK + NTSC[T_VSYNC_END] - NTSC[T_VSYNC];
     S.own = 1;
     if (H.timing_set(S.disp, w)) return -1;
     S.h = h; S.v = v;
@@ -277,10 +296,30 @@ static void crash_guard(void) {
     for (size_t i = 0; i < sizeof CRASH / sizeof *CRASH; i++) sigaction(CRASH[i], &a, &g_crash_old[i]);
 }
 
+/* Where only DJI's modes can be had (the clock does the rest, trim.c): the one for NTSC, whatever a picture that was killed or
+ * DJI's liveview left. S.h stays 0 where the panel does not take it or stays dark. */
+static void fixed_open(void) {
+    uint32_t w[64] = { 0 };
+    S.mode = TG_PANEL_OWN_MODE;
+    if (H.timing_get(S.disp, w)) return;
+    if (memcmp(w, NTSC, sizeof NTSC)) {
+        H.output(S.disp, 0);
+        const int r = mode_set(S.mode), on = screen_start();
+        fprintf(stderr, "screen: the panel was at %u kHz, %u, %u: mode %u again, %d %d\n", w[0], w[T_H], w[T_V], S.mode, r, on);
+        usleep(50000);
+        if (on && screen_start()) return;
+        memset(w, 0, sizeof w);
+        if (H.timing_get(S.disp, w)) return;
+    }
+    if (!memcmp(w, NTSC, sizeof NTSC)) { S.h = (int)w[T_H]; S.v = (int)w[T_V]; }
+    else fprintf(stderr, "screen: unknown timing: %u kHz, %u, %u of %u\n", w[0], w[T_H], w[T_VSYNC], w[T_V]);
+}
+
 static void timing_open(void) {
     crash_guard();
     uint32_t w[64] = { 0 };
     S.h = S.v = 0;
+    if (TG_PANEL_FIXED) { fixed_open(); return; }
     S.mode = H.mode_get(S.disp, w) || w[0] == MODE_OWN ? MODE_PANEL : w[0];
     if (w[0] == MODE_OWN) {
         fprintf(stderr, "screen: resetting panel from MODE_OWN to 100 Hz: %d\n", mode_set(MODE_PANEL));
@@ -295,7 +334,8 @@ static void timing_open(void) {
         return;
     }
     /* Keep the OLED panel at its native 100 Hz (10 ms vsync instead of 16.7 ms NTSC) for lower display latency. */
-    if (w[0] == NTSC[0] && w[1] == NTSC[1] && w[6] == NTSC[6]) {
+    /* The N3's LCD has one fixed timing, 60 Hz: nothing to keep (contract.json "panel".fixed) */
+    if (!TG_PANEL_FIXED && w[0] == NTSC[0] && w[1] == NTSC[1] && w[6] == NTSC[6]) {
         const double hz = NTSC[0] * 1e3 / ((double)w[T_H] * w[T_V]);
         if (hz < 95.0) (void)mode_set(MODE_PANEL);
     }
@@ -303,7 +343,15 @@ static void timing_open(void) {
 
 int screen_timing(int *h, int *v) { *h = S.h; *v = S.v; return S.h ? 0 : -1; }
 
-int screen_stop(int h, int v) {
+int screen_stop(int h, int v, int pal) {
+    if (TG_PANEL_FIXED) {       /* one timing, the modes are DJI's */
+        H.wait_sync(S.disp);
+        if (H.output(S.disp, 0)) return -1;
+        if (S.v == v) return 0;
+        if (mode_set(pal ? TG_PANEL_PAL_MODE : S.mode)) return -1;
+        S.h = h; S.v = v;
+        return 0;
+    }
     if (h != S.h || v != S.v || !S.own) {
         if (timing_set(h, v)) return -1;
         usleep(60000);
@@ -317,6 +365,15 @@ int screen_start(void) {
     for (int i = 0; i < 5 && (r = H.output(S.disp, 1)) != 0; i++) usleep(2000);
     if (r) fprintf(stderr, "screen: the panel does not start again: %d\n", r);
     return r ? -1 : 0;
+}
+
+int screen_dji_mode(void) {
+    uint32_t zero = 0;
+    if (load() < 0 || H.device_open("/dev/dji_display", &zero, &S.dev) || H.display_open(S.dev, &S.disp, 0)) return -1;
+    timing_open();
+    H.display_close(S.dev, &S.disp);
+    H.device_close(S.dev);
+    return S.h ? 0 : -1;
 }
 
 void screen_rhythm(double own) {
@@ -337,13 +394,27 @@ int screen_own_rate(void) {
     return 0;
 }
 
+static int plane_setup(void) {
+    blend_t b = { .enable = 1, .global_alpha = 1, .alpha = 255, .x = ((PANEL_W - S.width) / 2) & ~1, .y = ((PANEL_H - S.img_h) / 2) & ~1 };
+    int r = H.blending_set(S.disp, S.plane, &b);
+    if (!r) r = H.on_frame_cycle(S.disp, S.plane, on_pop, NULL);
+    return r;
+}
+
 int screen_open(int w, int h, int (*wait)(void)) {
     S.width = w;
+    S.img_h = h;
     if (load() < 0 || make_buffers(w, h) < 0) return -1;
-    if (lease_take() < 0) { fprintf(stderr, "screen: no tinkerglass session, or another app has the screen\n"); return -1; }
+    const int away = __atomic_load_n(&S.away, __ATOMIC_ACQUIRE);
+    if (!away && lease_take() < 0) { fprintf(stderr, "screen: no tinkerglass session, or another app has the screen\n"); return -1; }
     uint32_t zero = 0;
     int r = H.device_open("/dev/dji_display", &zero, &S.dev);
     if (!r) r = H.display_open(S.dev, &S.disp, 0);
+    if (away) {                         /* DJI's camera view has it: screen_back() takes it */
+        S.plane = -1;
+        if (r) fprintf(stderr, "screen: display: %d\n", r);
+        return r ? -1 : 0;
+    }
     /* DJI's liveview keeps the plane for some seconds after the link with an aircraft is gone */
     int tries = 0;
     do {
@@ -355,30 +426,34 @@ int screen_open(int w, int h, int (*wait)(void)) {
     } while (1);
     if (tries) fprintf(stderr, "screen: waited %.1f s for the video plane\n", tries * PLANE_MS / 1e3);
     if (r || S.plane != VIDEO0) { fprintf(stderr, "screen: video plane: %d (in use?)\n", r); S.plane = -1; return -1; }
-    blend_t b = { .enable = 1, .global_alpha = 1, .alpha = 255, .x = ((PANEL_W - w) / 2) & ~1, .y = ((PANEL_H - h) / 2) & ~1 };
-    if ((r = H.blending_set(S.disp, S.plane, &b)) || (r = H.on_frame_cycle(S.disp, S.plane, on_pop, NULL))) {
-        fprintf(stderr, "screen: plane setup: %d\n", r); return -1;
-    }
+    if ((r = plane_setup())) { fprintf(stderr, "screen: plane setup: %d\n", r); return -1; }
     timing_open();
     return 0;
 }
 
 int screen_resize(int w, int h) {
-    if (!S.disp || S.plane < 0) return -1;
+    if (!S.disp) return -1;
     const uint32_t stride = (uint32_t)(w + 255) & ~255u;
     const uint32_t need = stride * (uint32_t)h * 3u / 2u;
     if (need > S.buf_size) return -1;
-    H.wait_sync(S.disp);
-    H.wait_sync(S.disp);
+    pthread_rwlock_rdlock(&S.hw);
+    const int away = S.away;            /* (changes only under the write lock) */
+    if (!away && S.plane < 0) { pthread_rwlock_unlock(&S.hw); return -1; }
+    if (!away) {
+        H.wait_sync(S.disp);
+        H.wait_sync(S.disp);
+    }
     pthread_mutex_lock(&S.mu);
     for (int i = 0; i < BUFS; i++) S.buf[i].state = FREE;
     config_bufs(w, h);
     S.width = w;
+    S.img_h = h;
     S.last = NULL;
     pthread_mutex_unlock(&S.mu);
     blend_t b = { .enable = 1, .global_alpha = 1, .alpha = 255, .x = ((PANEL_W - w) / 2) & ~1, .y = ((PANEL_H - h) / 2) & ~1 };
-    if (H.blending_set(S.disp, S.plane, &b)) return -1;
-    return 0;
+    const int r = !away && H.blending_set(S.disp, S.plane, &b) ? -1 : 0;     /* away: screen_back() places it */
+    pthread_rwlock_unlock(&S.hw);
+    return r;
 }
 
 screen_buf_t *screen_get(void) {
@@ -396,9 +471,19 @@ void screen_put_back(screen_buf_t *b) {
     pthread_mutex_unlock(&S.mu);
 }
 
-int screen_push(screen_buf_t *sb) {
+static int screen_push_internal(screen_buf_t *sb, int rows_ready) {
     buf_t *b = (buf_t *)sb;
-    H.mem_sync(PTR(b->fb, FRM_MEM), 1);
+    pthread_rwlock_rdlock(&S.hw);
+    if (S.away) {                       /* drawn, and done with at once: the panel is DJI's */
+        pthread_mutex_lock(&S.mu);
+        b->state = FREE;
+        S.last = NULL;
+        pthread_mutex_unlock(&S.mu);
+        pthread_rwlock_unlock(&S.hw);
+        return 0;
+    }
+    if (rows_ready > 0 && rows_ready <= S.max_h) screen_rows(sb, 0, rows_ready);
+    else H.mem_sync(PTR(b->fb, FRM_MEM), 1);
     pthread_mutex_lock(&S.mu);
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -406,6 +491,7 @@ int screen_push(screen_buf_t *sb) {
     b->state = QUEUED; b->seq = S.st.pushed++; S.last = b;
     pthread_mutex_unlock(&S.mu);
     int r = H.push_frame(S.disp, S.plane, b->fb);
+    pthread_rwlock_unlock(&S.hw);
     if (r) {
         if (S.st.errors++ < 5) fprintf(stderr, "screen: push: %d\n", r);
         screen_put_back(sb);
@@ -413,9 +499,17 @@ int screen_push(screen_buf_t *sb) {
     return r ? -1 : 0;
 }
 
+int screen_push(screen_buf_t *sb) {
+    return screen_push_internal(sb, 0);
+}
+
+int screen_push_rows(screen_buf_t *sb, int rows_ready) {
+    return screen_push_internal(sb, rows_ready);
+}
+
 screen_buf_t *screen_front(void) {
     pthread_mutex_lock(&S.mu);
-    buf_t *b = S.last;
+    buf_t *b = S.away ? NULL : S.last;
     pthread_mutex_unlock(&S.mu);
     return b ? &b->b : NULL;
 }
@@ -424,10 +518,10 @@ void screen_rows(screen_buf_t *b, int row0, int row1) {
     for (int r = row0; r < row1; r++) {
         for (int k = 0; k < (r & 1 ? 1 : 2); k++) {
             const uint8_t *p = k ? b->uv + (size_t)b->stride * (r / 2) : b->y + (size_t)b->stride * r;
-            for (int x = 0; x < S.width; x += 64) __asm__ volatile("dc cvac, %0" :: "r"(p + x));
+            for (int x = 0; x < S.width; x += 64) LINE_OUT(p + x);
         }
     }
-    __asm__ volatile("dsb sy");
+    LINES_DONE();
 }
 
 int screen_vsync(void) { return H.wait_sync(S.disp) ? -1 : 0; }
@@ -466,8 +560,9 @@ void screen_stats(screen_stats_t *s) {
 }
 
 void screen_close(void) {
+    pthread_mutex_lock(&S.panel_mu);
     if (S.disp) {
-        if (S.own || S.h) {
+        if (TG_PANEL_FIXED ? (S.h && S.v != (int)NTSC[T_V]) : (S.own || S.h)) {
             if (mode_set(S.mode)) fprintf(stderr, "screen: the panel keeps our timing\n");
             else S.own = 0;
         }
@@ -479,7 +574,91 @@ void screen_close(void) {
     if (S.ion) { if (!c2d_stuck()) H.device_close(S.ion); S.ion = NULL; }
     for (int i = 0; i < BUFS; i++) { free(S.buf[i].fb); S.buf[i].fb = NULL; S.buf[i].state = FREE; }
     S.disp = S.dev = NULL;
+    S.plane = -1;
     lease_give();
+    pthread_mutex_unlock(&S.panel_mu);
+}
+
+/* ---- DJI's camera view (camera_view.h) ---- */
+int screen_is_away(void) { return __atomic_load_n(&S.away, __ATOMIC_ACQUIRE); }
+
+int screen_panel_begin(void) {
+    pthread_mutex_lock(&S.panel_mu);
+    if (!S.away && S.disp) return 0;
+    pthread_mutex_unlock(&S.panel_mu);
+    return -1;
+}
+
+void screen_panel_end(void) { pthread_mutex_unlock(&S.panel_mu); }
+
+static void set_away(int away) {
+    pthread_mutex_lock(&S.mu);
+    __atomic_store_n(&S.away, away, __ATOMIC_RELEASE);
+    for (int i = 0; i < BUFS; i++) if (S.buf[i].state == QUEUED) S.buf[i].state = FREE;      /* the display gives none back now */
+    S.last = NULL;
+    pthread_mutex_unlock(&S.mu);
+}
+
+int screen_away(void) {
+    pthread_mutex_lock(&S.panel_mu);
+    if (S.away || !S.disp) {            /* not open yet: screen_open() leaves the panel alone */
+        __atomic_store_n(&S.away, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&S.panel_mu);
+        return 0;
+    }
+    /* the panel as it was when we came: DJI's pipeline notes the mode it finds and goes back to it (see MODE_OWN) */
+    if (S.own || S.h) {
+        if (mode_set(S.mode)) {
+            fprintf(stderr, "screen: the panel keeps our timing: the screen stays ours\n");
+            pthread_mutex_unlock(&S.panel_mu);
+            return -1;
+        }
+        S.own = 0;
+        S.h = S.v = 0;
+        screen_rhythm(0.0);
+    }
+    pthread_rwlock_wrlock(&S.hw);       /* no picture on its way to the plane */
+    set_away(1);
+    if (S.plane >= 0) {
+        H.wait_sync(S.disp);            /* the last one handed over is shown */
+        const int r = H.release_plane(S.disp, S.plane);
+        if (r) fprintf(stderr, "screen: video plane release: %d\n", r);
+        S.plane = -1;
+    }
+    pthread_rwlock_unlock(&S.hw);
+    /* The GUI lease stays: given back, core.display restored the UI's background (the home picture) at once, and DJI's
+     * home screen showed over the cameras and again between the view's end and our return (2026-12-22). At alpha 255 the
+     * lease leaves the GUI plane's blending as DJI's own; it only keeps that background hidden and BACK/UP/DOWN from the
+     * UI's home screen, and BACK, while away, closes the view (view.c). */
+    pthread_mutex_unlock(&S.panel_mu);
+    return 0;
+}
+
+int screen_back(void) {
+    pthread_mutex_lock(&S.panel_mu);
+    if (!S.away || !S.disp) {           /* not open: screen_open() takes it all */
+        __atomic_store_n(&S.away, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&S.panel_mu);
+        return 0;
+    }
+    int r = 0;
+    if (S.plane < 0) {                  /* DJI's liveview keeps it for some seconds after the view */
+        int8_t p = VIDEO0;
+        r = H.aquire_plane(S.disp, 6, &p);
+        if (r || p != VIDEO0) { pthread_mutex_unlock(&S.panel_mu); return -1; }
+        pthread_rwlock_wrlock(&S.hw);
+        S.plane = p;
+        if ((r = plane_setup())) fprintf(stderr, "screen: plane setup again: %d\n", r);
+        pthread_rwlock_unlock(&S.hw);
+    }
+    if (S.lease < 0 && lease_take() < 0) { pthread_mutex_unlock(&S.panel_mu); return -1; }     /* a popup: later */
+    timing_open();                      /* as DJI left the panel; mended if need be */
+    screen_rhythm(0.0);
+    pthread_rwlock_wrlock(&S.hw);
+    set_away(0);
+    pthread_rwlock_unlock(&S.hw);
+    pthread_mutex_unlock(&S.panel_mu);
+    return 0;
 }
 
 void *screen_ion(void) { return S.ion; }

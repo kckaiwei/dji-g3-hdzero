@@ -19,6 +19,10 @@ int ofdm_luma_odd(const ofdm_mode_t *mode, const uint8_t *block);      /* one lu
  * 1: OFDM_GRADE_* (ofdm_mode.h). Header and mean are in the sign bits. Only on arm64; elsewhere 0. Reads 8 cells at least. */
 float ofdm_luma_harm(const uint8_t *block, int graded);
 float ofdm_chroma_harm(const uint8_t *block, int graded);
+/* The harm of a block's cells marked OFDM_DOUBT_CELL (ofdm_dsp_set_doubt 5), as Hide reckons that of doubted bits from the
+ * block's values: taken as doubted level bits, sign 1: all four. lc / cc of the mode; only on arm64, elsewhere 0. */
+float ofdm_luma_damage(const uint8_t *block, int lc, int sign);
+float ofdm_chroma_damage(const uint8_t *block, int cc, int sign);
 
 /* Decode a single macroblock row (8 lines) into an NV12 buffer (row_cells starts at row * row_cells_stride). */
 void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,

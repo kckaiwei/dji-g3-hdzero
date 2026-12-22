@@ -18,7 +18,8 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
 uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u; }
-int radio_s2_lo_khz(void) { return 0; }
+static int lo_khz;
+int radio_s2_lo_khz(void) { return lo_khz; }
 
 static struct s2_usb_cmd seen[32];
 static int n_seen, have_answer, rc_fails, calibrated;
@@ -111,6 +112,12 @@ int main(void) {
     s2_radio_set_upstream_cal(0);
     CHECK(tune() == 0);
     CHECK(amt(1) == S2_AMT_LITE_SET_CALIBRATION && amt(2) == S2_AMT_LITE_CONFIGURE && amt(4) == 0);
+
+    /* DSP 4 antennas' LO offset below zero (view/load.h): signed in the upper half of the mask's argument */
+    lo_khz = -105;
+    CHECK(tune() == 0);
+    CHECK(amt(2) == S2_AMT_LITE_CONFIGURE && amt_a2(2) == 0xff97000fu && s2_amt_lite_cfg_lo_off(amt_a2(2)) == -105);
+    lo_khz = 0;
 
     remove("upstream_tune_test.amt");
     g_s2.fd = -1;

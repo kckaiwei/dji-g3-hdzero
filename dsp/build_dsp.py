@@ -39,6 +39,7 @@ import ceva_sim
 import dsp_ofdm_kernels as ofdm_kern
 import dsp_kernels as kern
 import dsp_container
+import fe27_kernels as fe27_kern
 
 # Persistent DSP RPC mailbox in local DSP DMEM (ARM global view: 0x72000100)
 RPC_MBOX_DMEM       = 0x00000100
@@ -146,6 +147,7 @@ DEFAULT_STAGE_ADDR = 0x73350000  # inside quiet SHARERAM window 0x732f0000..0x73
 def build_dsp_rpc_container(
     stage_addr: int = DEFAULT_STAGE_ADDR,
     verify: bool = True,
+    fe27: bool = False,
 ) -> tuple[bytes, bytes, list[int]]:
     """
     Build the 100% clean-room persistent Sparrow2 DSP RPC engine container (`dsp_rpc.bin`).
@@ -228,7 +230,7 @@ def build_dsp_rpc_container(
         "do_exec_batch",       # 23 = OP_EXEC_BATCH
         "do_ofdm_fft1024_2ant",# 24 = OP_OFDM_FFT1024_2ANT
         "do_ofdm_nco_mix_2ant",# 25 = OP_OFDM_NCO_MIX_2ANT
-    ]
+    ] + (["do_fe27", "do_fe27_run"] if fe27 else [])   # 26 = OP_FE27, 27 = OP_FE27_RUN (dsp_rpc_fe.bin only)
     for grp_start in range(0, len(all_targets), 4):
         chunk = all_targets[grp_start : grp_start + 4]
         for idx_in_grp, _ in enumerate(chunk):
@@ -652,6 +654,18 @@ def build_dsp_rpc_container(
     asm.br("cmd_done")
     asm.nop(2)
 
+    if fe27:
+        # OP 26: DSP front end, one block: combine 4 antennas -> DC + mix +500 kHz -> 30.72 to 27 MS/s
+        #   a0, a1, a2 = parameter blocks of sub_fe_combine, sub_fe_dcmix, sub_fe_fir (dsp/fe27_kernels.py)
+        fe27_kern.emit_rpc_fe27(asm, _emit_reload_a0_a3)
+        asm.mov32_d(0, 0)
+        asm.br("cmd_done")
+        asm.nop(2)
+        # OP 27: the same, block after block from the sample ring into slots (tables: fe27_kernels.LIVE)
+        fe27_kern.emit_rpc_fe27_run(asm)
+        asm.br("cmd_done")
+        asm.nop(2)
+
     # 6. Completion fence: if batch_rem > 0, chain immediately to next command in DMEM with zero
     #    AP mailbox handshake! Otherwise restore clean vector modes, signal "S2OK", clear cmd_op.
     asm.label("cmd_done")
@@ -743,6 +757,9 @@ def build_dsp_rpc_container(
         kern.emit_sub_fft_stage(asm, n_vecs=nv, do_div2=False, label=f"sub_stage_v{nv}_nosc")
         kern.emit_sub_fft_stage(asm, n_vecs=nv, do_div2=True,  label=f"sub_stage_v{nv}_div2")
 
+    if fe27:
+        fe27_kern.emit_fe27_subs(asm)
+
     sec0_pmem, words = asm.finalize(align_bytes=32)
     ofdm_2ant_blob = build_ofdm_2ant_fft_tables()
 
@@ -763,8 +780,121 @@ def build_dsp_rpc_container(
     if verify:
         verify_bootstrap(boot_words, container, stage_addr=stage_addr)
         verify_dsp_rpc(words, poll_pc=asm.labels["poll_loop"], tbls=tbls, ofdm_2ant_blob=ofdm_2ant_blob)
+        if fe27:
+            verify_fe27(words, poll_pc=asm.labels["poll_loop"], blob=fe27_kern.make_device_test())
+            verify_fe27_run(words, poll_pc=asm.labels["poll_loop"], wait_pc=asm.labels["fe27r_wait"])
 
     return boot_bytes, container, words
+
+
+def verify_fe27(words: list[int], poll_pc: int, blob: bytes) -> None:
+    """Run OP_FE27 through the real dispatcher with the device test file, as the view will on the goggles."""
+    op, (a0, a1, a2), writes, checks = fe27_kern.parse_device_test(blob)
+    poll_idx = (poll_pc - 0x000002C0) // 2
+    sim = ceva_sim.CevaSim(words, base_addr=0x000002C0, strict_timing=True, cpm_regs={0x24: 0})
+    sim.run(start_addr=0x000002D0, stop_at={poll_pc}, max_packets=500)
+    for a, b in writes:
+        sim.load_bytes(a, b)
+    for addr, v in ((RPC_MBOX_A0_ADDR, a0), (RPC_MBOX_A1_ADDR, a1), (RPC_MBOX_A2_ADDR, a2),
+                    (RPC_MBOX_A3_ADDR, 0), (RPC_MBOX_STAT_ADDR, 0), (RPC_MBOX_CMD_ADDR, op)):
+        sim.write_u32(addr, v)
+    pkt0 = sim.pkt
+    nxt = sim._exec_one(poll_idx, poll_pc)
+    sim.pkt += 1
+    sim.run(start_addr=0x000002C0 + nxt * 2, stop_at={poll_pc}, max_packets=100_000)
+    assert sim.read_u32(RPC_MBOX_CMD_ADDR) == 0 and sim.read_u32(RPC_MBOX_STAT_ADDR) == RPC_STATUS_OK
+    for a, name, exp in checks:
+        got = sim.dump_bytes(a, len(exp))
+        bad = sum(1 for i in range(0, len(exp), 4) if got[i:i + 4] != exp[i:i + 4])
+        assert bad == 0, f"OP_FE27 {name}: {bad} of {len(exp) // 4} words differ"
+    print(f"[ok] OP_FE27 via the dispatcher: {sim.pkt - pkt0} pkts ({(sim.pkt - pkt0) / 624:.1f} us), "
+          f"{len(checks)} checks bit-exact")
+
+
+def verify_fe27_run(words: list[int], poll_pc: int, wait_pc: int, nblk: int = 7, seed: int = 31) -> None:
+    """OP_FE27_RUN through the dispatcher as hook.c drives it: tables from fe27_live.bin, a ring that wraps inside a
+    block, 7 blocks into 4 slots; at each slot wait the test is the ARM core (reads full slots in order, checks them
+    against the model with constant DC and history across blocks, frees them), once late so that the DSP spins."""
+    import numpy as np
+    import fe27_model as fm
+    L, B, NS = fe27_kern.LIVE, fm.BLOCK, fe27_kern.LIVE_SLOTS
+    ring, ring_len, rd = 0x732F8000, (5 * B // 2) * 8, 3 * B * 8 // 2       # block 1 wraps
+    rng = np.random.default_rng(seed)
+    raw, w = fm.make_raw(nblk * B, rng, rms=24.0, snr_db=[20, 14, 8, 2], gains=[1.0, 0.8, 0.6, 0.4])
+    raw_b = raw.astype(np.int8).tobytes()
+    fe = fm.Fe27(w, 4096)
+    fe.vsh, fe.rnd = fm.pack_params(6)      # as hook.c writes them: the shift in each slot's FIR block, rnd
+    di, dq = 7, -4
+    sim = ceva_sim.CevaSim(words, base_addr=0x000002C0, strict_timing=True, cpm_regs={0x24: 0})
+    sim.ddma_emulate = True
+    copied = [0]
+    ddma = sim._ddma
+
+    def ring_writer(ctl):             # the radio's writer: the bytes this copy reads, just before it reads them
+        if (ctl >> 28) != 0x5:        # (not the slots' copies out)
+            n = ctl & 0xFFFFF
+            sim.load_bytes(sim.cpm[0x1C], raw_b[copied[0]:copied[0] + n])
+            copied[0] += n
+        ddma(ctl)
+    sim._ddma = ring_writer
+    sim.run(start_addr=0x000002D0, stop_at={poll_pc}, max_packets=500)
+    for a, b in fe27_kern.live_tables():
+        sim.load_bytes(a, b)
+    sim.load_bytes(L["cvec"], fe27_kern.weight_vectors(fe.Wr, fe.Wi))
+    sim.load_bytes(L["dcv"], struct.pack("<hh", di, dq) * 16)
+    for s_ in range(NS):
+        sim.load_bytes(L["pb_fir"] + 32 * s_ + 20, struct.pack("<i", fe.vsh))
+    sim.load_bytes(L["rnd"], struct.pack("<16I", *([(fe.rnd & 0xFFFF) * 0x10001] * 16)))
+    sim.load_bytes(L["cdesc"], fe27_kern.copy_descriptors(ring, ring_len, rd, nblk))
+    sim.write_u32(L["rb"] + 8, nblk)
+    for addr, v in ((RPC_MBOX_A0_ADDR, 0), (RPC_MBOX_A1_ADDR, 0), (RPC_MBOX_A2_ADDR, 0),
+                    (RPC_MBOX_A3_ADDR, 0), (RPC_MBOX_STAT_ADDR, 0), (RPC_MBOX_CMD_ADDR, fe27_kern.OP_FE27_RUN)):
+        sim.write_u32(addr, v)
+    pkt0 = sim.pkt
+    st = {"read": 0, "bad": 0, "late": 0}
+
+    def arm_reads(limit):
+        while st["read"] < limit and sim.read_u32(L["flags"] + 16 * (st["read"] % NS)) == 1:
+            k = st["read"]
+            re, im = fe.combine(raw[k * B:(k + 1) * B])
+            xr, _ = fm.wrap16(re - di)
+            xi, _ = fm.wrap16(im - dq)
+            y = fe.fir(*fe.mix(xr, xi))
+            slot = L["ext"] + (k % NS) * fe27_kern.LIVE_SLOT_BYTES        # the copy in SHARERAM, as the ARM core reads
+            out = np.frombuffer(sim.dump_bytes(slot, 4 * fm.PACK66_WORDS), dtype="<u4")
+            want = np.frombuffer(fm.pack66(fm.clamp12(y.real, y.imag)), dtype="<u4")      # the packed 6+6 bits
+            st["bad"] += int(np.count_nonzero(out != want))
+            sums = struct.unpack("<32i", sim.dump_bytes(slot + fe27_kern.LIVE_OUT_BYTES, 128))
+            st["bad"] += int(sum(sums[:16]) != int(re.sum())) + int(sum(sums[16:]) != int(im.sum()))
+            sim.write_u32(L["flags"] + 16 * (k % NS), 0)
+            st["read"] += 1
+
+    pc, waits = poll_pc, 0
+    while True:
+        nxt = sim._exec_one((pc - 0x000002C0) // 2, pc)
+        sim.pkt += 1
+        sim.run(start_addr=0x000002C0 + nxt * 2, stop_at={poll_pc, wait_pc}, max_packets=sim.pkt + 400_000)
+        pc = poll_pc if sim.read_u32(RPC_MBOX_CMD_ADDR) == 0 else wait_pc
+        if pc == poll_pc:
+            break
+        waits += 1
+        if waits == NS + 1 and not st["late"]:
+            st["late"] = 1            # the ARM core late once: the DSP must spin, not overwrite
+            continue
+        arm_reads(nblk)
+    arm_reads(nblk)
+    assert sim.read_u32(RPC_MBOX_STAT_ADDR) == RPC_STATUS_OK
+    assert st["read"] == nblk, f"OP_FE27_RUN: {st['read']} of {nblk} blocks"
+    ins = [e for e in sim.ddma_log if (e[0] >> 28) != 0x5]
+    outs = [e for e in sim.ddma_log if (e[0] >> 28) == 0x5]
+    assert len(ins) == nblk + 1, f"OP_FE27_RUN: {len(ins)} ring copies for {nblk} blocks"
+    want_out = [(0x50000000, L["ext"] + (k % NS) * fe27_kern.LIVE_SLOT_BYTES, L["slot"] + (k % NS) * fe27_kern.LIVE_SLOT_BYTES,
+                 fe27_kern.LIVE_SLOT_BYTES) for k in range(nblk)]
+    assert [(c & 0xF0000000, e, i, n) for c, e, i, n in outs] == want_out, f"OP_FE27_RUN: slot copies {outs}"
+    assert st["bad"] == 0 and fe.wraps == 0, f"OP_FE27_RUN: {st['bad']} mismatches, {fe.wraps} wraps"
+    per = (sim.pkt - pkt0) / nblk
+    print(f"[ok] OP_FE27_RUN via the dispatcher: {nblk} blocks into {NS} slots bit-exact, ring wrap and a slot wait "
+          f"included, {per:.0f} pkts/block ({per / 624:.1f} us of {fm.BLOCK / 30.72:.0f} us)")
 
 
 def build_clean_fft1024_test(stage_addr: int = DEFAULT_STAGE_ADDR, verify: bool = True) -> tuple[bytes, bytes, list[int]]:
@@ -1297,6 +1427,12 @@ def main() -> int:
                     help="Output dsp_boot.bin path (default: assets/dsp_boot.bin).")
     ap.add_argument("--stage-addr", type=lambda s: int(s, 0), default=DEFAULT_STAGE_ADDR,
                     help="SHARERAM container staging address (default: 0x73350000).")
+    ap.add_argument("--fe-out", type=Path, default=repo_root / "assets/dsp_rpc_fe.bin",
+                    help="Output of the image with OP_FE27 (default: assets/dsp_rpc_fe.bin).")
+    ap.add_argument("--fe-test-out", type=Path, default=repo_root / "assets/fe27_test.bin",
+                    help="Output of the OP_FE27 device test data (default: assets/fe27_test.bin).")
+    ap.add_argument("--fe-live-out", type=Path, default=repo_root / "assets/fe27_live.bin",
+                    help="Output of the OP_FE27_RUN tables the view writes (default: assets/fe27_live.bin).")
     ap.add_argument("--check", action="store_true",
                     help="Verify existing output files match freshly assembled bytes bit-for-bit.")
     ap.add_argument("--no-verify", action="store_true",
@@ -1310,7 +1446,15 @@ def main() -> int:
         verify=not args.no_verify,
     )
 
+    _, fe_container, _ = build_dsp_rpc_container(stage_addr=args.stage_addr, verify=not args.no_verify, fe27=True)
+    fe_test = fe27_kern.make_device_test()
+    fe_live = fe27_kern.make_live_file()
+    fe27_kern.check_live_header(repo_root / "hook/fe27_live.h")
+
     if args.check:
+        for path, data in ((args.fe_out, fe_container), (args.fe_test_out, fe_test), (args.fe_live_out, fe_live)):
+            if not path.is_file() or path.read_bytes() != data:
+                raise SystemExit(f"MISMATCH: {path} does not match freshly assembled bytes")
         if not args.boot_out.is_file() or args.boot_out.read_bytes() != boot_bytes:
             raise SystemExit(f"MISMATCH: {args.boot_out} does not match freshly assembled dsp_boot.bin")
         if not args.output.is_file() or args.output.read_bytes() != container:
@@ -1322,6 +1466,10 @@ def main() -> int:
         args.boot_out.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(container)
         args.boot_out.write_bytes(boot_bytes)
+        args.fe_out.write_bytes(fe_container)
+        args.fe_test_out.write_bytes(fe_test)
+        args.fe_live_out.write_bytes(fe_live)
+        print(f"[ok] Wrote {len(fe_container)} B -> {args.fe_out}, {len(fe_test)} B -> {args.fe_test_out}")
         print(f"[ok] Wrote {len(boot_bytes)} B -> {args.boot_out}")
         print(f"[ok] Wrote {len(container)} B -> {args.output}")
         print(f"Clean-room DSP RPC engine: PMEM={len(words)*2} B @ 0x000002c0, "

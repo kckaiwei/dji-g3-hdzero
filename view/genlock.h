@@ -20,7 +20,7 @@
 #define GL_SECONDS  32          /* the line through the pictures' beginnings goes over so many */
 #define GL_FIRST    20          /* so many before the panel is set: the rate is good to about 1 ppm then */
 #define GL_MIN      30          /* pictures a second, else that second does not count */
-#define GL_MOST     80
+#define GL_MOST     128         /* pictures a second that are noted: 90 at 540p90 (80 cut off its last tenth) */
 #define GL_AHEAD    800.0       /* added to what nine in ten pictures need */
 #define GL_HAND     1800.0      /* from the first row written to the sync: BEAM_LATCH and a little */
 #define GL_SLOWER   2e-6        /* rather a little slow: the sync then comes later, not too early */
@@ -72,6 +72,17 @@ typedef struct {
     double slack;                           /* of the last second, with `set` */
     int h, v;
 } genlock_t;
+
+/* Whether the panel is given a camera's rate (us a refresh, panel_every() applied). 60 Hz is what it is known to do;
+ * 90 Hz (540p90) only with `at90` (dev.conf panel_90): its timing lies between the 100 and the 60 Hz ones the panel
+ * runs, but it was never seen on the goggles. Else the panel keeps its 100 Hz. */
+#define GL_60_FROM  16000.0
+#define GL_60_TO    17400.0
+#define GL_90_FROM  10900.0
+#define GL_90_TO    11400.0
+static inline int gl_can(double T0, int at90) {
+    return (T0 >= GL_60_FROM && T0 <= GL_60_TO) || (at90 && T0 >= GL_90_FROM && T0 <= GL_90_TO);
+}
 
 static inline void gl_camera(genlock_t *g, double T0) {     /* from the beginning, but not how often it was set */
     const genlock_t o = *g;
@@ -299,7 +310,7 @@ static inline int gl_watch(genlock_t *g, const beam_t *b) {
     g->good = 0;
     if (++g->bad < GL_BAD) return 0;
     g->bad = g->set = 0;
-    if (g->sets >= GL_SETS + g->moved) { g->off = 1; g->due = 0; } else g->due = g->m >= GL_FIRST;
+    if (g->sets >= GL_SETS + g->moved) { g->off = 1; g->due = 0; } else g->due = (g->m >= GL_FIRST || g->known);
     return 1;
 }
 #endif /* OFDM_GENLOCK_H */

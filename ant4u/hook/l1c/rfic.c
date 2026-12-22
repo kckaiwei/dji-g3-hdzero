@@ -19,6 +19,14 @@
 #define RC_POLL_LIMIT 100u
 #define RC_DONE (1u << 5)
 
+/* Board differences. Port numbers in this file are logical: port 0 = antennas 0/1. */
+#if defined(S2_BOARD_N3)
+#include "rfic_n3.h"
+#define RF_SPI_PORT(port) RF_N3_SPI_PORT(port)
+#else
+#define RF_SPI_PORT(port) (port)
+#endif
+
 struct reg16_pair {
     uint16_t off;
     uint16_t val;
@@ -182,8 +190,8 @@ struct spi_port {
 
 static struct spi_port init_port(uint32_t port)
 {
-    uint32_t addr = RFIC_SPI_BASE + RFIC_SPI_STRIDE * port;
-    uint32_t companion = RFIC_SPI_COMPANION + RFIC_SPI_COMPANION_STRIDE * port;
+    uint32_t addr = RFIC_SPI_BASE + RFIC_SPI_STRIDE * RF_SPI_PORT(port);
+    uint32_t companion = RFIC_SPI_COMPANION + RFIC_SPI_COMPANION_STRIDE * RF_SPI_PORT(port);
     struct spi_port spi = { addr, (companion >> 8) << 1 };
 
     S2_REG32(addr + 0x10u) = SPI_CFG_WRITE;
@@ -423,10 +431,35 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
         g_rfic_awake[port] = 1;
     }
 
+    /* Frequency-dependent words. The N3 reads them from its table; the Goggles 3
+     * build keeps the fixed values. */
+#if defined(S2_BOARD_N3)
+    const struct rf_n3_words n3 = rf_n3_words(tune->nf);
+#define RF_WORDS const
+#define W_B1_46  n3.b1_46
+#define W_B1_40  n3.b1_40
+#define W_B74_41 n3.b74_41
+#define W_B5_41  n3.b5_41
+#define W_B6_41  n3.b6_41
+#define W_B56_47 n3.b56_47
+#define W_B9_45  n3.b9_45
+#define W_B2_45  n3.b2_45
+#else
+#define RF_WORDS static const
+#define W_B1_46  0x4682u
+#define W_B1_40  0x4005u
+#define W_B74_41 0x4103u
+#define W_B5_41  0x4104u
+#define W_B6_41  0x4104u
+#define W_B56_47 0x4704u
+#define W_B9_45  0x4565u
+#define W_B2_45  0x4525u
+#endif
+
     /* 1. Band 4 PLL, VCO & LO distribution enable (stock L1C 0x7301a918: bank 1 0x47=0x1f, 0x54=0x1f;
      *    live 0x5200e804..0x5200e83c). Without 0x47/0x54=0x1f, rfic_cold_init leaves 0x54=0x00! */
-    static const uint16_t pll_pre[] = {
-        0x7c01u, 0x471fu, 0x541fu, 0x4682u, 0x583cu, 0x4005u, 0x4800u, 0x5627u, 0x5cbbu, 0x4952u,
+    RF_WORDS uint16_t pll_pre[] = {
+        0x7c01u, 0x471fu, 0x541fu, W_B1_46, 0x583cu, W_B1_40, 0x4800u, 0x5627u, 0x5cbbu, 0x4952u,
         0x7c00u, 0x0000u,
     };
     for (size_t i = 0u; i < sizeof(pll_pre) / sizeof(pll_pre[0]); i++) {
@@ -458,11 +491,11 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
 
     /* 2. Enable RFIC RX LNA/mixer/TIA banks 4..7 (stock L1C 0x7301a63e + table 0x46cc4:
      *    Band 4 RX banks 5 & 6 use 0x41=0x04, 0x47=0x04 at 5.8-5.9 GHz) */
-    static const uint16_t rx_fe[] = {
-        0x7c07u, 0x4103u, 0x4764u,
-        0x7c04u, 0x4103u, 0x4764u,
-        0x7c05u, 0x4104u, 0x4704u,
-        0x7c06u, 0x4104u, 0x4704u,
+    RF_WORDS uint16_t rx_fe[] = {
+        0x7c07u, W_B74_41, 0x4764u,
+        0x7c04u, W_B74_41, 0x4764u,
+        0x7c05u, W_B5_41, W_B56_47,
+        0x7c06u, W_B6_41, W_B56_47,
         0x7c00u,
     };
     for (size_t i = 0u; i < sizeof(rx_fe) / sizeof(rx_fe[0]); i++) {
@@ -515,9 +548,9 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
     }
 
     /* 5. Enable Band 4 5.8 GHz RX LNA resonator banks 9 & 2 (live RX-only 0x5200e948..0x5200e974) */
-    static const uint16_t rx_lna_5g[] = {
-        0x7c09u, 0x4565u, 0x4101u,
-        0x7c02u, 0x4525u, 0x4101u,
+    RF_WORDS uint16_t rx_lna_5g[] = {
+        0x7c09u, W_B9_45, 0x4101u,
+        0x7c02u, W_B2_45, 0x4101u,
         0x7c03u, 0x4500u, 0x4100u,
         0x7c08u, 0x4500u, 0x4100u,
         0x7c00u,
@@ -738,6 +771,76 @@ enum s2_amt_lite_status s2_amt_lite_cal_dcoc(uint32_t ant_mask, uint32_t mode,
     if (after_rms)  *after_rms  = a_rms;
     return S2_AMT_LITE_OK;
 }
+
+#if defined(S2_BOARD_N3)
+/* Mean DC per lane over 8 windows, after 4 that are dropped so a change has taken effect */
+static int n3_dc_read(uint32_t mask, int32_t i_out[4], int32_t q_out[4])
+{
+    int32_t mi[4], mq[4];
+    for (unsigned a = 0u; a < 4u; a++) i_out[a] = q_out[a] = 0;
+    for (unsigned n = 0u; n < 12u; n++) {
+        if (!s2_amt_lite_rxdfe_measure_dc(mask, mi, mq)) return 0;
+        if (n < 4u) continue;
+        for (unsigned a = 0u; a < 4u; a++) { i_out[a] += mi[a]; q_out[a] += mq[a]; }
+    }
+    for (unsigned a = 0u; a < 4u; a++) { i_out[a] /= 8; q_out[a] /= 8; }
+    return 1;
+}
+
+/* One register of one RF bank, on both chips */
+static int n3_dc_write(uint32_t mask, uint8_t bank, uint8_t reg, uint8_t val)
+{
+    int ok = 1;
+    for (uint32_t p = 0u; p < 2u; p++) {
+        if (((mask >> (p * 2u)) & 3u) == 0u) continue;
+        struct spi_port spi = init_port(p);
+        ok &= rfic_write_bank_reg(&spi, bank, reg, val);
+    }
+    return ok;
+}
+
+static uint32_t n3_dc_word(int32_t i, int32_t q)
+{
+    return ((uint32_t)i & 0xffffu) | ((uint32_t)q << 16);
+}
+
+/* A measurement only: which DC there is and which register moves it. The registers are left at 0x08, as the cold
+ * init and the calibration leave them; the gain and the digital removal are put back. */
+enum s2_amt_lite_status s2_amt_lite_n3_dc_diag(uint32_t ant_mask, int32_t tuned_gain_db, uint32_t *out)
+{
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return S2_AMT_LITE_CLOCK_UNLOCKED;
+    const uint32_t mask = ant_mask & 0x0fu;
+    if (mask == 0u) return S2_AMT_LITE_BAD_ARGUMENT;
+    for (unsigned w = 0u; w < S2_N3_DC_DIAG_WORDS; w++) out[w] = 0u;
+
+    const int32_t gain[2] = { tuned_gain_db, 36 };
+    enum s2_amt_lite_status st = S2_AMT_LITE_OK;
+    for (unsigned g = 0u; g < 2u && st == S2_AMT_LITE_OK; g++) {
+        st = s2_amt_lite_rf_set_gain(mask, gain[g], gain[g]);
+        for (unsigned off = 0u; off < 2u && st == S2_AMT_LITE_OK; off++) {
+            uint32_t *block = out + (g * 2u + off) * S2_N3_DC_DIAG_BLOCK;
+            int32_t ilo[4], qlo[4], ihi[4], qhi[4];
+            s2_amt_lite_rxdfe_set_dcoc_bypass((int)off);
+            if (!n3_dc_read(mask, ilo, qlo)) { st = S2_AMT_LITE_TIMEOUT; break; }
+            for (unsigned a = 0u; a < 4u; a++) block[a] = n3_dc_word(ilo[a], qlo[a]);
+            for (unsigned b = 0u; b < 3u && st == S2_AMT_LITE_OK; b++) {
+                for (unsigned r = 0u; r < 4u; r++) {
+                    const uint8_t bank = (uint8_t)(5u + b), reg = (uint8_t)(0x4eu + r);
+                    const int ok = n3_dc_write(mask, bank, reg, 0u) && n3_dc_read(mask, ilo, qlo) &&
+                                   n3_dc_write(mask, bank, reg, 15u) && n3_dc_read(mask, ihi, qhi);
+                    (void)n3_dc_write(mask, bank, reg, 8u);
+                    if (!ok) { st = S2_AMT_LITE_TIMEOUT; break; }
+                    for (unsigned a = 0u; a < 4u; a++)
+                        block[4u + (b * 4u + r) * 4u + a] = n3_dc_word(ihi[a] - ilo[a], qhi[a] - qlo[a]);
+                }
+            }
+        }
+    }
+    s2_amt_lite_rxdfe_set_dcoc_bypass(0);
+    (void)s2_amt_lite_rf_set_gain(mask, tuned_gain_db, tuned_gain_db);
+    return st;
+}
+#endif
 
 enum s2_amt_lite_status s2_amt_lite_rf_set_gain(uint32_t ant_mask, int32_t gain_even_db,
                                                 int32_t gain_odd_db)

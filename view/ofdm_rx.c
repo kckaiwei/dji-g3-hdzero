@@ -17,7 +17,8 @@
     void P##drain(ofdm_frontend_t *); \
     void P##antenna_changed(ofdm_frontend_t *); \
     void P##status(const ofdm_frontend_t *, ofdm_status_t *); \
-    const ofdm_osd_t *P##osd(const ofdm_frontend_t *);
+    const ofdm_osd_t *P##osd(const ofdm_frontend_t *); \
+    int P##diag(ofdm_frontend_t *, char *, size_t);
 DECLARE(ofdm_flown_)
 DECLARE(ofdm_v3_)
 #if defined(__aarch64__)
@@ -30,7 +31,7 @@ void ofdm_v3_push_resampled_f16(ofdm_frontend_t *, const ofdm_cf16_t *, size_t, 
 #define RX(NAME, P) { .name = NAME, .create = P##create, .destroy = P##destroy, .push_resampled = P##push_resampled, F16(P) \
     .push_iq44_direct = P##push_iq44_direct, .push_iq88_direct = P##push_iq88_direct, .push_iq66_direct = P##push_iq66_direct, \
     .set_row_cb = P##set_row_cb, .came = P##came, .row_came = P##row_came, .set_doubt = P##set_doubt, .start_thread = P##start_thread, .drain = P##drain, \
-    .antenna_changed = P##antenna_changed, .status = P##status, .osd = P##osd }
+    .antenna_changed = P##antenna_changed, .status = P##status, .osd = P##osd, .diag = P##diag }
 
 const ofdm_rx_t OFDM_RX[OFDM_RX_N] = {
     [OFDM_RX_FLOWN] = RX("flown", ofdm_flown_),

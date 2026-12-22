@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
  * entry.c — tinkerglass preload module for OpenOFDM.
- * Runs inside dji_glasses: wires background-clip poll caching, hides O4 UI clutter
- * and keeps the goggles awake while open_ofdm_view holds its run lock.
+ * Runs inside dji_glasses: wires background-clip poll caching, hides O4 UI clutter,
+ * keeps the goggles awake while open_ofdm_view holds its run lock, and makes way for DJI's camera view (see_through.c).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -23,6 +23,7 @@
 #include "stock_ui.h"
 #include "aircraft.h"
 #include "record.h"
+#include "see_through.h"
 
 TG_MOD("open_ofdm");
 
@@ -64,7 +65,7 @@ static int read_hud_battery(int *record, int *refresh, int *live) {
 /* Once each power-on, not once each start of the UI: a pilot who left OpenOFDM stays in DJI's menus */
 static int first_of_boot(void) {
     char id[64] = "", was[64] = "";
-    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    int fd = open(TG_OPEN_OFDM_BOOT_ID, O_RDONLY | O_CLOEXEC);
     if (fd < 0 || !g_opened[0]) { if (fd >= 0) close(fd); return 0; }
     ssize_t n = read(fd, id, sizeof id - 1);
     close(fd);
@@ -110,7 +111,7 @@ static void power_on_open(void) {
     g_po.log_at = log_size();
     const int r = ofdm_open_last();
     TG_LOG(g_host, r < 0 ? TG_WARN : TG_INFO, "power-on: %s", r > 0 ? "opening the last channel" :
-           r == 0 ? "not opened, analog has the radio" : "the launch request cannot be written");
+           r == 0 ? "not opened, radio unavailable" : "the launch request cannot be written");
     g_po.watch = r > 0;
     g_po.began = g_po.rounds = 0;
 }
@@ -167,6 +168,7 @@ static void *worker(void *arg) {
         ofdm_stock_ui_set(on, batt);
         ofdm_record_live(live);
         ofdm_record_step(on, sw, refresh);
+        ofdm_see_through_step(on);
         open_at_power_on(on, live);
         usleep(250 * 1000);
     }
@@ -182,6 +184,9 @@ int tg_mod_init(const tg_host *h) {
         snprintf(g_status, sizeof g_status, "%s/status", run);
         snprintf(g_log, sizeof g_log, "%s/%s", run, TG_OPEN_OFDM_LOG_FILE);
         ofdm_record_files(run);
+#if TG_CAPS_CAMVIEW                     /* the Goggles 3's only so far (contract.json caps.camview): elsewhere taps go on to DJI */
+        ofdm_see_through_start(h, run);
+#endif
     }
     char data[200] = "";
     if (h->path(TG_PATH_KIND_DATA, NULL, data, sizeof data) > 0)

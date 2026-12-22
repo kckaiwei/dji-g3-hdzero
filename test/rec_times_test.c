@@ -116,6 +116,9 @@ int main(void)
     CHECK(ofdm_rec_period(100, 6000, 0, 1 / 60.0, 1 / 60.0, &h) == 1 / 60.0 && fabs(ofdm_rec_period(100, 5900, 0, 1 / 60.0, 1 / 60.0, &h) - 0.01695) < 1e-5);
     CHECK(ofdm_rec_period(60.1, 1802, 0, 0.020, 0.020, &h) == 0 && fabs(ofdm_rec_period(60.1, 1802, 0, 1 / 30.0, 1 / 30.0, &h) - 0.03335) < 1e-5);
     CHECK(fabs(ofdm_rec_period(120, 6800, 0, 1 / 60.0, 0.020, &h) - 0.017647) < 1e-5);                   /* it changed on the way */
+    /* 540p90 with the panel at 90 Hz (dev.conf panel_90): every second refresh, 22.2 ms; also after 2 s on the 20 ms of 100 Hz */
+    CHECK(fabs(ofdm_rec_period(100, 4500, 0, 2 / 90.0, 2 / 90.0, &h) - 2 / 90.0) < 1e-9 && fabs(ofdm_rec_period(100, 4500, 0, 0.020, 2 / 90.0, &h) - 2 / 90.0) < 1e-9);
+    CHECK(fabs(ofdm_rec_period(100, 4400, 0, 2 / 90.0, 2 / 90.0, &h) - 100 / 4400.0) < 1e-9 && ofdm_rec_period(95, 4500, 0, 2 / 90.0, 2 / 90.0, &h) == 0);
 
     strcpy(g_dir, "/tmp/rec-times-XXXXXX");
     CHECK(mkdtemp(g_dir) != NULL);

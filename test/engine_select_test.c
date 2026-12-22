@@ -36,6 +36,15 @@ int main(void) {
     CHECK(!s.hide && s.conceal == 1 && s.recording == OFDM_REC_LOSSLESS && s.cells == 2 && s.rec_start == OFDM_REC_START_SWITCH);
     CHECK(s.osd && s.hud_side == 3 && s.early && s.match && s.warnings == 1 && s.lost && s.aspect == 0 && s.rec_switch);
     CHECK(!s.testmode && !s.rx_log && !s.pair && !s.c2d && !s.direct && !s.panel_rows);
+    CHECK(s.hold == 8);                                 /* On signal loss: Last picture 8 s */
+    s = with("hold=Last picture 8 s\n");     CHECK(s.hold == 8);
+    s = with("hold=Last picture 15 s\n");    CHECK(s.hold == 15);
+    s = with("hold=Search page at once\n");  CHECK(s.hold == 0);
+    s = with("hold=Last picture 5 s\n");     CHECK(s.hold == 5);
+    s = with("hold=Last picture 30 s\n");    CHECK(s.hold == 30);
+    s = with("hold=Last picture always\n");  CHECK(s.hold == -1);
+    s = with("hold=something else\n");       CHECK(s.hold == 8);
+    s = with("hold=Last picture 10 s\n");    CHECK(s.hold == 8);      /* (a value of the first draft) */
     s = with("osd=1\n");                    CHECK(s.read && s.engine == DSP4);      /* saved by an older version */
     s = with("engine=E3T\n");               CHECK(s.engine == E3T && !s.follow);
     s = with("engine=DSP (recommended)\n"); CHECK(s.engine == DSP4 && s.follow && s.follow_fast);
@@ -61,6 +70,8 @@ int main(void) {
     s = dev("engine=DSP 3 antennas\n");     CHECK(s.engine == DSP4);
     s = dev("engine=E3T\n");                CHECK(s.engine == E3T);
     s = dev("testmode=1\n");                CHECK(s.testmode && s.engine == DSP4);
+    /* the panel at 90 Hz for 540p90: off as released, and only dev.conf turns it on */
+    CHECK(!with("").panel_90 && !with("panel_90=1\n").panel_90 && dev("panel_90=1\n").panel_90 && !dev("panel_90=0\n").panel_90);
     s = both("testmode=1\n", "");           CHECK(!s.testmode);
     /* the raw switches of before, in dev.conf: they replace the default Faster */
     s = dev("follow=1\n");                  CHECK(s.follow == 1 && s.follow_fast == 0 && s.rx_log == 0);
@@ -68,6 +79,11 @@ int main(void) {
     s = dev("follow=1\nfollow_fast=1\n");   CHECK(s.follow == 1 && s.follow_fast == 1);
     s = dev("follow=1\nrx_log=1\n");        CHECK(s.follow == 1 && s.rx_log == 1);
     s = dev("steady=1\n");                  CHECK(s.steady == 1 && s.follow == 0 && s.follow_fast == 0);
+    s = dev("steady=2\n");                  CHECK(s.steady == 2 && s.follow == 0 && s.follow_fix == 0);
+    s = dev("weights=Steadier (short)\n"); CHECK(s.steady == 2 && !s.follow && !s.follow_fix);
+    s = dev("weights=Steadier (short) + corrected\n"); CHECK(s.steady == 2 && s.follow_fix && !s.follow);
+    s = dev("weights=Steadier + corrected\n"); CHECK(s.steady == 1 && s.follow_fix);
+    s = dev("");                            CHECK(s.steady == 0 && s.follow && s.follow_fast);   /* default unchanged: Faster */
     s = dev("follow=1\nfollow_fix=1\n");    CHECK(s.follow == 1 && s.follow_fast == 0 && s.follow_fix == 1);
     /* every combination gets an AP and a CP image that belong together */
     static const struct { const char *in, *ap, *cp; } k_img[] = {
@@ -92,6 +108,11 @@ int main(void) {
         { "weights=Faster + corrected\nrx_log=1\n", "ap_ofdm4hl2.bin", "cp_ofdm4g2.bin" },
         { "follow=1\nweights=Steadier\n", "ap_ofdm4s2.bin", "cp_ofdm4s2.bin" },
         { "weights=Steadier + corrected\n", "ap_ofdm4sh2.bin", "cp_ofdm4s2.bin" },
+        { "weights=Steadier (short)\n", "ap_ofdm4s8.bin", "cp_ofdm4s8.bin" },
+        { "weights=Steadier (short)\nrx_log=1\n", "ap_ofdm4s8l.bin", "cp_ofdm4s8.bin" },
+        { "weights=Steadier (short) + corrected\n", "ap_ofdm4s8h.bin", "cp_ofdm4s8.bin" },
+        { "weights=Steadier (short) + corrected\nrx_log=1\n", "ap_ofdm4s8hl.bin", "cp_ofdm4s8.bin" },
+        { "steady=2\nfollow_fix=1\n", "ap_ofdm4s8h.bin", "cp_ofdm4s8.bin" },
         { "weights=nonsense\n", NULL, NULL },
         { "engine=E3T\n", NULL, NULL },
     };
@@ -138,6 +159,12 @@ int main(void) {
     s = with("rec_start=Automatic\n");                       CHECK(s.rec_start == OFDM_REC_START_PICTURE);
     s = with("rec_switch=0\n");                CHECK(s.rec_switch);        /* always: the setting is gone */
     s = both("", "rec_switch=0\n");            CHECK(!s.rec_switch);
+    /* the LO offset of DSP 4 antennas (view/load.h): on the channel (0) unless dev.conf says otherwise; not from the menu */
+    ofdm_settings_read("there/is/no/such.conf", &s); CHECK(s.lo_offset == OFDM_LO_OFFSET_4ANT && s.lo_offset == 0);
+    s = both("", "lo_offset=-105\n");         CHECK(s.lo_offset == -105);
+    s = both("", "lo_offset=-210\n");         CHECK(s.lo_offset == -210);
+    s = both("", "lo_offset=-600\n");         CHECK(s.lo_offset == 0);  /* beyond what the L1C takes: the default */
+    s = with("lo_offset=-105\n");             CHECK(s.lo_offset == 0);  /* a development switch */
     printf(fails ? "%d FAILED\n" : "engine_select: ok\n", fails);
     return fails != 0;
 }

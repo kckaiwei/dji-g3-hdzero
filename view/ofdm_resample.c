@@ -187,7 +187,8 @@ size_t ofdm_resampler_process(ofdm_resampler_t *rs, const int16_t *iq, size_t pa
                 ofdm_ramp(rs->osc_r, rs->osc_i, OFDM_RS_BLOCK, ph0, 2.0 * M_PI * rs->cycles_per_sample);
             }
             if (rs->n > 0) {
-                int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
+                const int kmax = rs->dc_k ? rs->dc_k : 64;
+                int k = rs->dc_blocks < kmax ? rs->dc_blocks + 1 : kmax;
                 rs->mean_i += ((double)rs->sum_i / OFDM_RS_BLOCK - rs->mean_i) / k;
                 rs->mean_q += ((double)rs->sum_q / OFDM_RS_BLOCK - rs->mean_q) / k;
                 rs->sum_i = 0; rs->sum_q = 0;
@@ -252,7 +253,8 @@ static inline void rs_dot(const float *h, const float *xr, const float *xi, ofdm
 
 static inline void rs_update_dc(ofdm_resampler_t *rs, size_t at) {
     if (at == 0 && rs->n > 0) {
-        const int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
+        const int kmax = rs->dc_k ? rs->dc_k : 64;
+        const int k = rs->dc_blocks < kmax ? rs->dc_blocks + 1 : kmax;
         rs->mean_i += ((double)rs->sum_i / OFDM_RS_BLOCK - rs->mean_i) / k;
         rs->mean_q += ((double)rs->sum_q / OFDM_RS_BLOCK - rs->mean_q) / k;
         rs->sum_i = rs->sum_q = 0;
@@ -283,7 +285,7 @@ static size_t rs_polyphase_flush(ofdm_resampler_t *rs, ofdm_cf_t *out, size_t n_
         vst1q_f32(&o[2].re, vpaddq_f32(p2, p3));
         o += 4;
         j += 4;
-        if (j >= up) { j -= up; b0 += down; }
+        while (j >= up) { j -= up; b0 += down; }    /* up < 4 (27 MS/s in, 27 out: up 1) passes it more than once */
     }
 #endif
     for (;;) {

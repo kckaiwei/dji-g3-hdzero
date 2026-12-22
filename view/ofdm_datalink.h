@@ -32,6 +32,8 @@ typedef struct {
     uint8_t   blk[128];
     int       fill;
     int       bad_sync;
+    int       dry;              /* blocks with data since the last good packet: out of step when it grows (dl_block) */
+    uint64_t  dry_packets;
     uint8_t   buf[256];
     int       nbuf;
     ofdm_osd_t osd;

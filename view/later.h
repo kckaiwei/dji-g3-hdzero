@@ -20,7 +20,7 @@ static struct {
     sem_t sem;
     pthread_t th;
     int running, quit;
-    struct { int full, append; void (*call)(void); char path[300], text[1600]; } f[LATER_N];
+    struct { int full, append; void (*call)(void); char path[300], text[2600]; } f[LATER_N];
 } g_later;
 
 #define LATER_APPEND_MAX (2 << 20)
@@ -54,6 +54,7 @@ static void later_write(const char *path, const char *text, int append) {
 
 static void *later_run(void *arg) {
     (void)arg;
+    pthread_setname_np(pthread_self(), "oo_later");
     for (int quit = 0; !quit;) {
         while (sem_wait(&g_later.sem) != 0) { }
         quit = __atomic_load_n(&g_later.quit, __ATOMIC_ACQUIRE);

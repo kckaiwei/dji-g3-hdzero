@@ -46,9 +46,11 @@ static uint32_t nco_step(int32_t offset_hz)
 static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db)
 {
     uint32_t ant_mask   = ant_arg & 0xffffu;
-    uint32_t lo_off_khz = (ant_arg >> 16) & 0xffffu;
-    if (lo_off_khz > 500u) return S2_AMT_LITE_BAD_ARGUMENT;
-    uint32_t lo_khz = center_khz + lo_off_khz;
+    /* LO offset from the channel, signed kHz in bits 16..31: the receiver's own DC (its spur) lands this far from the
+     * middle, the NCO below brings the channel back. Below zero moves it deeper into the DC hole (view/load.h). */
+    int32_t lo_off_khz = s2_amt_lite_cfg_lo_off(ant_arg);
+    if (lo_off_khz > 500 || lo_off_khz < -500) return S2_AMT_LITE_BAD_ARGUMENT;
+    uint32_t lo_khz = (uint32_t)((int32_t)center_khz + lo_off_khz);
     if (lo_khz < BAND4_LO_MIN_KHZ || lo_khz > BAND4_LO_MAX_KHZ ||
         ant_mask == 0u || (ant_mask & ~BAND4_RX_MASK) != 0u || gain_db < -15 || gain_db > 45) {
         return S2_AMT_LITE_BAD_ARGUMENT;

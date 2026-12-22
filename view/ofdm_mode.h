@@ -51,6 +51,9 @@ typedef struct {
 /* or, of the DSP engine (ofdm_dsp_set_doubt 4): the same three bits for all cells of a symbol, 0 received well to 7 as good as
  * noise (OFDM_SYMBOL_DB), with OFDM_DOUBT_SIGN below them as without. */
 #define OFDM_SYMBOL_SHIFT 5
+/* or, of the DSP engine with the slicer's doubts (ofdm_dsp_set_doubt 5): OFDM_SYMBOL_* as 4, and in bit 4 whether one of the
+ * cell's points lay near a line between two decisions (its level bits mostly: ap_ofdm.c S2_AP_DOUBT) */
+#define OFDM_DOUBT_CELL   0x10
 #define OFDM_SYMBOL_DB    { -20.0f, -18.5f, -17.0f, -15.5f, -14.0f, -12.0f, -9.0f }   /* the error from which on it is 1 .. 7 */
 
 #define OFDM_TAIL_END    2

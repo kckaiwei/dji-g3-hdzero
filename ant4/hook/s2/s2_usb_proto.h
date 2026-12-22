@@ -41,6 +41,8 @@
 #define S2_USB_OP_DEMOD_BATCH        25u /* Phase C zero-VTX silicon loopback: feed 2-ant IQ -> demod -> 480 B/sym */
 #define S2_USB_OP_AMT_LITE           26u /* a0=AMT Lite command, a1..a3=args -> state, LO kHz, NCO, RC */
 #define S2_USB_OP_RFIC_DUMP          27u /* a0=port(0/1), a1=bank(0..15) -> extra_len=128 (regs 0x00..0x7f) */
+#define S2_USB_OP_REACQ              28u /* mid-stream EP1 OUT while DEMOD_STREAM runs: search anew in the ring (CP acquire,
+                                              * demodulator restart, gain back), no retune; images before it ignore it */
 
 /* S2_USB_OP_FFT_STREAM a0 feature flags */
 #define S2_FFT_FLAG_CMUL             (1u << 8)  /* chain stock OP_CMUL_CONJ after FFT */
@@ -122,6 +124,10 @@ _Static_assert(sizeof(struct s2_ofdm_telem) == 128u, "s2_ofdm_telem size");
 #define S2_OFDM_SYM_FLAG_LOCK_RESET   (1u << 2)
 #define S2_OFDM_SYM_FLAG_SKIP         (1u << 3) /* first packet after a catch-up or skip-ahead bank jump */
 #define S2_OFDM_SYM_FLAG_4ANT_MRC     (1u << 4) /* 4-antenna per-subcarrier CEVA-XC MRC active */
+#define S2_OFDM_SYM_FLAG_AXES         (1u << 5) /* inner_q15 carries signed Q15 axes share [-32767..+32767] */
+#define S2_OFDM_SYM_FLAG_DOUBT        (1u << 6) /* S2_AP_DOUBT: the chunk's doubt block holds this symbol's
+                                                 * 112 B, ph bits 4..7 = base_f & 15 (ofdm_rx_dsp.c) */
+#define S2_OFDM_DOUBT_BYTES           112u      /* per symbol, after the chunk's 32 packets */
 
 struct s2_ofdm_sym_pkt {
     uint16_t magic;       /* +0x00: S2_OFDM_SYM_PKT_MAGIC (0x5348) */

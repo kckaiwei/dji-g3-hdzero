@@ -1113,6 +1113,31 @@ static inline float soft_graded(const uint8_t *b) {
     return (float)vaddvq_u16(vmlal_u8(s, h, vld1_u8(SOFT_LUMA + 16))) * 0.2f;
 }
 float ofdm_luma_harm(const uint8_t *block, int graded) { return graded ? soft_graded(block) : (float)soft_luma(block); }
+/* OFDM_DOUBT_CELL (the slicer's doubts) as doubted level bits, or with sign as both: what they would do to the block, as Hide's
+ * dmg_luma / dmg_chroma reckon it from the block's own values */
+static inline bits128_t cell_doubt_bits(const uint8_t *b, int n, int sign) {
+    uint8_t d[32];
+    const uint8_t m = sign ? 15u : 12u;
+    for (int i = 0; i < n; i++) d[i] = (b[i] & OFDM_DOUBT_CELL) ? m : 0u;
+    for (int i = n; i < 32; i++) d[i] = 0u;
+    return block_bits(d, n);
+}
+float ofdm_luma_damage(const uint8_t *block, int lc, int sign) {
+    const bits128_t d = cell_doubt_bits(block, lc, sign);
+    if (!d.x) return 0.0f;
+    int32_t v[32];
+    const bits128_t x = block_bits(block, lc);
+    (void)dec_luma_neon(x, v);
+    return dmg_luma(x, d, v);
+}
+float ofdm_chroma_damage(const uint8_t *block, int cc, int sign) {
+    const bits128_t d = cell_doubt_bits(block, cc, sign);
+    if (!d.x) return 0.0f;
+    int32_t v[16];
+    const bits128_t x = block_bits(block, cc);
+    (void)dec_chroma_neon(x, v);
+    return dmg_chroma(x, d, v);
+}
 float ofdm_chroma_harm(const uint8_t *block, int graded) {
     static const uint8_t OFTEN[16] = { 0, 2, 5, 10, 2, 4, 7, 12, 5, 7, 10, 15, 10, 12, 15, 20 };       /* of 25, as in soft_graded */
     if (!graded) return (float)soft_chroma(block);
@@ -1408,6 +1433,8 @@ void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, siz
 #else
 /* other hosts (tests): nothing is hidden */
 float ofdm_luma_harm(const uint8_t *block, int graded) { (void)block; (void)graded; return 0.0f; }
+float ofdm_luma_damage(const uint8_t *block, int lc, int sign) { (void)block; (void)lc; (void)sign; return 0.0f; }
+float ofdm_chroma_damage(const uint8_t *block, int cc, int sign) { (void)block; (void)cc; (void)sign; return 0.0f; }
 float ofdm_chroma_harm(const uint8_t *block, int graded) { (void)block; (void)graded; return 0.0f; }
 void ofdm_decode_row_nv12_hide(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells, int row, int to,
                               uint8_t *y_dst, uint8_t *uv_dst, int stride, const ofdm_hide_t *hide) {

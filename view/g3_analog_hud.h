@@ -6,7 +6,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * Changed for tinkerglass: one font (DJI's italic) and the signal's colours only, the caller counts the bars, a row for
- * each antenna in use, no recording (DJI shows its own), a strip for the screen's edge, and the places.
+ * each antenna in use, no recording (DJI shows its own), a strip for the screen's edge, the places, and the two
+ * antennas in the headband.
  */
 #ifndef ODJI_G3_ANALOG_HUD_H
 #define ODJI_G3_ANALOG_HUD_H
@@ -14,6 +15,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "../gen/tg_open_ofdm_contract.h"
 
 #define G3H_SIDE_OFF     0
 #define G3H_SIDE_LEFT    1
@@ -39,6 +41,7 @@ typedef struct {
                                    0: the picture fills the screen: a strip over it */
     uint32_t shown;             /* the antennas with a row, 1 << G3H_* */
     uint32_t used;              /* those of them in use */
+    uint32_t headband;          /* 1 << G3H_A2, G3H_A3: that receiver is on its antenna in the headband (H2, H3) */
     int      bars[G3H_ANTS];    /* 0..4 each */
     int      quality;           /* 1 red, 2 amber, 3 good: the picture's, its colour */
     int      cvbs_ok;           /* 0: NO SIG, in red and without the rows */
@@ -446,15 +449,23 @@ static void g3h_draw_signal_bars(uint32_t *buf, int w, int h, float x, float y_b
     }
 }
 
+/* A row's name: what its receiver is connected to */
+static inline const char *g3h_ant_name(const g3h_params_t *p, int ant)
+{
+    static const char *const NAMES[G3H_ANTS] = { "A2", "A3", "R0", "R1" }, *const HEADBAND[2] = { "H2", "H3" };
+    return ant <= G3H_A3 && (p->headband >> ant & 1u) ? HEADBAND[ant] : NAMES[ant];
+}
+
 /* ---- Design #4 Exact Chamfered DJI Goggles 3 + V-Stance Paddles + Center X ---- */
 static void g3h_draw_design4_goggles(uint32_t *buf, int w, int h,
                                      float ox, float oy, float sz_w,
-                                     uint32_t act_mask, int is_dual,
+                                     uint32_t act_mask, uint32_t headband,
                                      uint32_t accent_rgb, uint32_t rim_rgb)
 {
     const float s = sz_w / 48.0f;
-    const int a2 = (act_mask & 1u) != 0u;
-    const int a3 = (act_mask & 2u) != 0u;
+    const int h2 = (act_mask & headband & 1u) != 0u, h3 = (act_mask & headband & 2u) != 0u;
+    const int a2 = (act_mask & 1u) != 0u && !h2;
+    const int a3 = (act_mask & 2u) != 0u && !h3;
     const int r0 = (act_mask & 4u) != 0u; /* "/" */
     const int r1 = (act_mask & 8u) != 0u; /* "\" */
 
@@ -466,7 +477,9 @@ static void g3h_draw_design4_goggles(uint32_t *buf, int w, int h,
         g3h_draw_capsule(buf, w, h, ox + 41.8f * s, oy + 4.2f * s, ox + 39.2f * s, oy + 2.2f * s, 0.72f * s, accent_rgb, 0.92f);
         g3h_draw_capsule(buf, w, h, ox + 39.2f * s, oy + 2.2f * s, ox + 35.8f * s, oy + 2.5f * s, 0.72f * s, accent_rgb, 0.92f);
     }
-    if (is_dual) {
+
+    /* no headband in the way: a dashed line between the antennas when more than one is combined */
+    if (!TG_CAPS_HEADBAND && (act_mask & (act_mask - 1u))) {
         g3h_draw_capsule(buf, w, h, ox + 16.2f * s, oy + 8.0f * s, ox + 19.2f * s, oy + 7.0f * s, 0.65f * s, accent_rgb, 0.78f);
         g3h_draw_capsule(buf, w, h, ox + 22.0f * s, oy + 6.5f * s, ox + 26.0f * s, oy + 6.5f * s, 0.65f * s, accent_rgb, 0.85f);
         g3h_draw_capsule(buf, w, h, ox + 28.8f * s, oy + 7.0f * s, ox + 31.8f * s, oy + 8.0f * s, 0.65f * s, accent_rgb, 0.78f);
@@ -484,6 +497,18 @@ static void g3h_draw_design4_goggles(uint32_t *buf, int w, int h,
                        a3 ? accent_rgb : 0xffffffu, a3 ? 1.0f : 0.36f);
     g3h_draw_circle(buf, w, h, ox + 35.35f * s, oy + 15.05f * s, 1.45f * s,
                     a3 ? 0xffffffu : rim_rgb, a3 ? 0.88f : 0.62f);
+
+    /* the headband over the goggles, each half the antenna in it */
+    for (int side = 0; TG_CAPS_HEADBAND && side < 2; side++) {
+        static const float BAND[3][2] = { {8.6f, 4.6f}, {6.4f, 8.6f}, {1.9f, 10.4f} };     /* out from the middle, up from the frame */
+        const int on = side ? h3 : h2;
+        for (int i = 0; i < 2; i++) {
+            const float m = side ? s : -s;
+            g3h_draw_capsule(buf, w, h, ox + 24.0f * s + m * BAND[i][0], oy + 17.0f * s - s * BAND[i][1],
+                             ox + 24.0f * s + m * BAND[i + 1][0], oy + 17.0f * s - s * BAND[i + 1][1], 1.35f * s,
+                             on ? accent_rgb : 0x9aa0a6u, on ? 1.0f : 0.62f);
+        }
+    }
 
     static const float OUTER_RAW[12][2] = {
         {14.2f,17.0f}, {33.8f,17.0f}, {41.6f,22.8f}, {43.4f,29.6f},
@@ -509,6 +534,14 @@ static void g3h_draw_design4_goggles(uint32_t *buf, int w, int h,
     }
     g3h_draw_poly(buf, w, h, inner_p, 12, 0xffffffu, 0.13f, 0xffffffu, 0.50f, 0.52f * s);
 
+#if TG_TUNE_LAYOUT == 2
+    /* the N3's inner antennas are two patches side by side, R0 left of R1 */
+    for (int side = 0; side < 2; side++) {
+        const int on = side ? r1 : r0;
+        g3h_draw_rot_rrect(buf, w, h, ox + (side ? 30.3f : 17.7f) * s, oy + 25.6f * s, 3.0f * s, 3.0f * s, 0.9f * s,
+                           1.0f, 0.0f, on ? accent_rgb : 0xffffffu, on ? 1.0f : 0.24f);
+    }
+#else
     const float c48 = 0.66913f, s48 = 0.74314f;
     const float xcx = ox + 24.0f * s, xcy = oy + 26.7f * s;
     const float xhw = 1.35f * s, xhh = 6.3f * s, xrd = 1.05f * s;
@@ -524,6 +557,7 @@ static void g3h_draw_design4_goggles(uint32_t *buf, int w, int h,
         g3h_draw_rot_rrect(buf, w, h, xcx, xcy, xhw, xhh, xrd, c48,  s48, r0 ? accent_rgb : 0xffffffu, r0 ? 1.0f : 0.24f);
         g3h_draw_rot_rrect(buf, w, h, xcx, xcy, xhw, xhh, xrd, c48, -s48, r1 ? accent_rgb : 0xffffffu, r1 ? 1.0f : 0.24f);
     }
+#endif
 }
 
 /* Bake smooth soft dark drop shadow behind fg -> out (premul ARGB) */
@@ -575,6 +609,10 @@ static void g3h_bake_shadow(const uint32_t *fg, uint32_t *out, uint8_t *a_tmp, u
 static void g3h_fmt_db(int32_t db, char out[16])
 {
     char *p = out;
+    if (db <= -1000) {                  /* HUD_DB_NONE: no level measured */
+        *p++ = '-'; *p++ = '-'; *p++ = ' '; *p++ = 'd'; *p++ = 'B'; *p = '\0';
+        return;
+    }
     if (db < 0) { *p++ = '-'; db = -db; }
     if (db >= 100) *p++ = (char)('0' + ((db / 100) % 10));
     if (db >= 10)  *p++ = (char)('0' + ((db / 10) % 10));
@@ -636,9 +674,8 @@ static void g3h_draw_battery(uint32_t *buf, int w, int h, float cx, float y, flo
 /* One antenna's row: its name at (x, y) and its bars beside it */
 static void g3h_draw_ant(uint32_t *buf, int w, int h, const g3h_params_t *p, int ant, float x, float y, float k, uint32_t acc)
 {
-    static const char *const NAMES[G3H_ANTS] = { "A2", "A3", "R0", "R1" };
     const int on = (p->used >> ant & 1u) != 0u;
-    g3h_draw_text(buf, w, h, x, y, NAMES[ant], 14.5f * k, 1.30f * k, on ? acc : 0xffffffu, on ? 1.0f : 0.34f);
+    g3h_draw_text(buf, w, h, x, y, g3h_ant_name(p, ant), 14.5f * k, 1.30f * k, on ? acc : 0xffffffu, on ? 1.0f : 0.34f);
     g3h_draw_signal_bars(buf, w, h, x + 42.0f * k, y + 15.0f * k, 9.0f * k, 5.2f * k, 18.0f * k,
                          p->cvbs_ok ? p->bars[ant] : 0, acc, on ? 1.0f : 0.34f);
 }
@@ -650,7 +687,13 @@ static void g3h_update_cache(g3h_cache_t *c, const g3h_params_t *p)
     if (c->main_valid && memcmp(&c->last_main, p, sizeof *p) == 0) return;
 
     int rows[G3H_ANTS], n = 0, used = 0;
-    for (int a = 0; a < G3H_ANTS; a++) {
+#if TG_TUNE_LAYOUT == 2
+    static const int ORDER[G3H_ANTS] = { G3H_A2, G3H_R0, G3H_R1, G3H_A3 };     /* as on the N3, left to right */
+#else
+    static const int ORDER[G3H_ANTS] = { G3H_A2, G3H_A3, G3H_R0, G3H_R1 };
+#endif
+    for (int i = 0; i < G3H_ANTS; i++) {
+        const int a = ORDER[i];
         if (p->cvbs_ok && (p->shown >> a & 1u)) rows[n++] = a;      /* no picture: the bars would be empty */
         used += (int)(p->used >> a & 1u);
     }
@@ -664,7 +707,6 @@ static void g3h_update_cache(g3h_cache_t *c, const g3h_params_t *p)
 
     if (p->side == G3H_SIDE_CENTER) {
         static const float SCALE[G3H_SIZE_COUNT] = { 0.84f, 1.00f, 1.12f, 1.24f };
-        static const char *const NAMES[G3H_ANTS] = { "A2", "A3", "R0", "R1" };
         const float k = SCALE[size];
         const float ch_w = g3h_measure_text(p->channel, 22.0f * k);
         /* as wide for every level: another width is a new file and a new bitmap */
@@ -678,14 +720,14 @@ static void g3h_update_cache(g3h_cache_t *c, const g3h_params_t *p)
         memset(fg, 0, (size_t)W * (size_t)H * 4u);
         g3h_draw_rot_rrect(fg, W, H, (float)W * 0.5f, (float)H * 0.5f, (float)W * 0.5f - 4.0f * k,
                            (float)H * 0.5f - 4.0f * k, 12.0f * k, 1.0f, 0.0f, 0x050a10u, 0.54f);
-        g3h_draw_design4_goggles(fg, W, H, 16.0f * k, 4.0f * k, 48.0f * k, p->used, used > 1, acc, hi);
+        g3h_draw_design4_goggles(fg, W, H, 16.0f * k, 4.0f * k, 48.0f * k, p->used, p->headband, acc, hi);
         g3h_draw_text(fg, W, H, 72.0f * k, 21.0f * k, mtag, 13.0f * k, 1.25f * k, acc, 0.96f);
         g3h_draw_capsule(fg, W, H, 124.0f * k, 14.0f * k, 124.0f * k, 42.0f * k, 0.8f * k, hi, 0.22f);
         for (int i = 0; i < n; i++) {
             const int ant = rows[i];
             const int on = (p->used >> ant & 1u) != 0u;
             const float ax = 136.0f * k + 86.0f * (float)i * k;
-            g3h_draw_text(fg, W, H, ax, 20.0f * k, NAMES[ant], 13.5f * k, 1.25f * k, on ? acc : hi, on ? 1.0f : 0.34f);
+            g3h_draw_text(fg, W, H, ax, 20.0f * k, g3h_ant_name(p, ant), 13.5f * k, 1.25f * k, on ? acc : hi, on ? 1.0f : 0.34f);
             g3h_draw_signal_bars(fg, W, H, ax + 34.0f * k, 34.0f * k, 7.5f * k, 4.0f * k, 15.0f * k,
                                  on && p->cvbs_ok ? p->bars[ant] : 0, acc, on ? 1.0f : 0.34f);
         }
@@ -706,7 +748,7 @@ static void g3h_update_cache(g3h_cache_t *c, const g3h_params_t *p)
         H = (int)(foot + 92.0f * k + 0.5f);
         memset(fg, 0, (size_t)W * (size_t)H * 4u);
         const float icon_w = 100.0f * k, mid = (float)W * 0.5f;
-        g3h_draw_design4_goggles(fg, W, H, mid - icon_w * 0.5f, 10.0f * k, icon_w, p->used, used > 1, acc, hi);
+        g3h_draw_design4_goggles(fg, W, H, mid - icon_w * 0.5f, 10.0f * k, icon_w, p->used, p->headband, acc, hi);
         g3h_draw_text(fg, W, H, mid - g3h_measure_text(mtag, 14.5f * k) * 0.5f, 110.0f * k, mtag, 14.5f * k, 1.30f * k, acc, 0.96f);
         for (int i = 0; i < n; i++) g3h_draw_ant(fg, W, H, p, rows[i], mid - 59.0f * k, (144.0f + 30.0f * (float)i) * k, k, acc);
         g3h_draw_text(fg, W, H, mid - g3h_measure_text(p->channel, 23.0f * k) * 0.5f, foot + 4.0f * k, p->channel, 23.0f * k, 1.95f * k, hi, 1.0f);
@@ -729,7 +771,7 @@ static void g3h_update_cache(g3h_cache_t *c, const g3h_params_t *p)
         g3h_draw_poly(fg, W, H, pill, 4, 0x050a10u, 0.56f, acc, 0.55f, 0.65f * k);
         g3h_draw_text(fg, W, H, px + 4.5f * k, 20.5f * k, mtag, 11.5f * k, 1.05f * k, acc, 1.0f);
         g3h_draw_text(fg, W, H, x, 44.5f * k, db_s, 13.0f * k, 1.15f * k, lo, 0.90f);
-        g3h_draw_design4_goggles(fg, W, H, x + 122.0f * k, 6.0f * k, 66.0f * k, p->used, used > 1, acc, hi);
+        g3h_draw_design4_goggles(fg, W, H, x + 122.0f * k, 6.0f * k, 66.0f * k, p->used, p->headband, acc, hi);
         g3h_draw_battery(fg, W, H, x + 252.0f * k, 26.0f * k, k, p->batt_pct, p->batt_charging);
         c->main_x = p->side == G3H_SIDE_LEFT ? 52 : 1868 - W;
         c->main_y = p->vpos == G3H_VPOS_TOP ? 40 : p->vpos == G3H_VPOS_MIDDLE ? (1080 - H) / 2 : 1044 - H;

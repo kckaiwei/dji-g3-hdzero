@@ -18,4 +18,9 @@ enum s2_amt_lite_status s2_amt_lite_cal_dcoc(uint32_t ant_mask, uint32_t mode,
                                              uint32_t *before_rms, uint32_t *after_rms);
 void s2_amt_lite_rf_stop(uint32_t ant_mask);
 
+#if defined(S2_BOARD_N3)
+/* out: S2_N3_DC_DIAG_WORDS words, see s2_l1c_amt_lite.h */
+enum s2_amt_lite_status s2_amt_lite_n3_dc_diag(uint32_t ant_mask, int32_t tuned_gain_db, uint32_t *out);
+#endif
+
 #endif

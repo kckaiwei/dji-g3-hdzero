@@ -490,7 +490,125 @@ def emit_sub_vshl3_fast(asm: ca.CevaAsm, label: str = "sub_vshl3_fast") -> None:
     asm.nop(2)
 
 
-def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") -> None:
+def _emit_doubt_pack(asm: ca.CevaAsm, mbox_a1: int) -> None:
+    """
+    Doubt bits of the rot_slice passes -> 64 B at a14 + 48 B at mbox->a3 (see `_ref_rot_slice_doubt`).
+    In: a13 = doubt scratch (index 0), a7 = base_f, a3 = rot scratch, word dscr[i] = (re << (i & 15)) |
+    (im << (16 + (i & 15))) for the scratch index i of each bin. Out word m (lane m of two vectors):
+    bins base_align + 32m + 0..15 in its low half, + 16..31 in its high half, each the OR of re and im.
+    Four sets of 8 rows, set (q, e): row j, unit u = 8 bins at base_align + 512q + 16e + 32(8u + j) (+8 for
+    the second half of the 16), summed as rows, turned into columns, summed: lane 8u + j = block 16q + 8u + j.
+    Leaves a2, a3, a7 alone (the nibble packer comes after).
+    """
+    asm.shift(7, -3, 12, logical=True)   # a12 = base_f >> 3
+    asm.mov32_r(32, "s1")
+    asm.mov32_r(96, "s2")
+    asm.mov32_d(1024, 1)
+    asm.mov32_d(64, 4)
+    asm.shift(12, 5, 12, logical=True)   # a12 = 4 * base_align
+    asm.mov32_d(1088, 5)
+    asm.mov32_d(2048, 6)
+    asm.mov32_d(3072, 8)
+    asm.mov32_d(2112, 9)
+    asm.add(13, 12, 12)                  # a12 = &dscr[base_align]
+    asm.mov32_d(3136, 10)
+    asm.mov32_d(128, 15)
+    asm.nop(3)
+    asm.pkt(ca.enc_add(12, 1, 1, unit=0), ca.enc_add(12, 4, 4, unit=1))
+    asm.pkt(ca.enc_add(12, 5, 5, unit=0), ca.enc_add(12, 6, 6, unit=1))
+    asm.pkt(ca.enc_add(12, 8, 8, unit=0), ca.enc_add(12, 9, 9, unit=1))
+    asm.pkt(ca.enc_add(12, 10, 10, unit=0), ca.enc_add(3, 15, 15, unit=1))   # a15 = scratch + 128
+    asm.mov_d_to_r(2, 12)
+    asm.mov_d_to_r(3, 1)
+    asm.nop(3)
+    asm.mov_d_to_r(7, 15)                # r7 = scratch + 128: the four sums
+    asm.mov_d_to_r(1, 14)                # r1 = out
+    ptrs = [(12, 1), (4, 5), (6, 8), (9, 10)]
+    xs = ["vi8", "vi9", "vi10", "vi11", "vo0", "vo1", "vo2", "vo3"]
+    for k in range(4):
+        # 8 rows: set 2e (s1 = +32 B) + set 2e+1 (s2 = +96 B -> next row)
+        # (VB ALU ops carry a 0x3808 tail and may not share a packet with these loads)
+        for j in range(8):
+            t = "vo3" if (j & 1) else "vo2"
+            asm.pkt(ca.enc_vlddw(2, f"vi{j}", mode="s1", unit=0, vu=0),
+                    ca.enc_vlddw(3, f"vi{j}", mode="s1", unit=1, vu=1))
+            if j:
+                asm.vadd16(f"vi{j-1}", "vo2" if (j & 1) else "vo3", f"vi{j-1}")   # disjoint bits: + = |
+            asm.pkt(ca.enc_vlddw(2, t, mode="s2", unit=0, vu=0), ca.enc_vlddw(3, t, mode="s2", unit=1, vu=1))
+        asm.vadd16("vi7", "vo3", "vi7")
+        # Rows -> columns (lane j of unit u = block 8u + j), as the nibble packer does it
+        asm.vtransdw(0, 1, 2, 3, 0, xs[0], xs[1], 0)
+        asm.vtransdw(0, 1, 2, 3, 2, xs[2], xs[3], 0)
+        asm.vtransdw(0, 1, 2, 3, 4, xs[4], xs[5], 0)
+        asm.vtransdw(0, 1, 2, 3, 6, xs[6], xs[7], 0)
+        asm.vtransdw(4, 5, 6, 7, 0, xs[0], xs[1], 1)
+        asm.vtransdw(4, 5, 6, 7, 2, xs[2], xs[3], 1)
+        asm.vtransdw(4, 5, 6, 7, 4, xs[4], xs[5], 1)
+        asm.vtransdw(4, 5, 6, 7, 6, xs[6], xs[7], 1)
+        if k < 3:
+            asm.mov_d_to_r(2, ptrs[k + 1][0])
+            asm.mov_d_to_r(3, ptrs[k + 1][1])
+        else:
+            asm.nop(2)
+        asm.vadd16(xs[0], xs[1], xs[0])
+        asm.vadd16(xs[2], xs[3], xs[2])
+        asm.vadd16(xs[4], xs[5], xs[4])
+        asm.vadd16(xs[6], xs[7], xs[6])
+        asm.nop(1)
+        asm.vadd16(xs[0], xs[2], xs[0])
+        asm.nop(1)
+        asm.vadd16(xs[4], xs[6], xs[4])
+        asm.nop(2)
+        asm.vadd16(xs[0], xs[4], xs[0])   # 16 blocks: re bits low, im bits high
+        asm.vstdw(xs[0], 7, mode="s0")    # scratch + 128 + 64k
+    # OR re and im, even halves low, odd halves high: both output vectors at once
+    asm.mov_d_to_r(7, 15)
+    asm.nop(2)
+    asm.pkt(ca.enc_vlddw(7, "vi0", mode="s0", unit=0))
+    asm.pkt(ca.enc_vlddw(7, "vi1", mode="s0", unit=0))
+    asm.pkt(ca.enc_vlddw(7, "vi2", mode="s0", unit=0))
+    asm.pkt(ca.enc_vlddw(7, "vi3", mode="s0", unit=0))
+    for v in range(4):
+        asm.vshift(f"vi{v}", 1, f"vi{4 + v}", logical=True)       # vc1 = -16: im bits low
+    asm.nop(1)
+    for v in range(4):
+        asm.vand(f"vi{v}", f"vi{4 + v}", xs[v])
+    for v in range(4):
+        asm.vxor(f"vi{v}", f"vi{4 + v}", f"vi{v}")
+    for v in range(4):
+        asm.vxor(f"vi{v}", xs[v], f"vi{v}")                        # low half = re | im
+    asm.vshift("vi0", 2, "vi0", logical=True)                      # vc2 = +16
+    asm.vshift("vi1", 2, "vi1", logical=True)
+    asm.vshift("vi2", 2, "vi2", logical=True)
+    asm.vshift("vi3", 2, "vi3", logical=True)
+    asm.vshift("vi0", 1, "vi0", logical=True)
+    asm.vshift("vi2", 1, "vi2", logical=True)
+    asm.nop(2)
+    asm.vadd16("vi0", "vi1", "vi0")
+    asm.vadd16("vi2", "vi3", "vi2")
+    asm.mov32_r(mbox_a1 + 8, "r4")
+    asm.nop(1)
+    asm.vstdw("vi0", 1, mode="none")              # words 0..15 -> mbox->a1 (64 B aligned)
+    asm.pkt(ca.enc_vstdw("vi2", 7, mode="none"), ca.enc_ldw(4, 11, post_inc=False, unsigned=False, unit=1))
+    # words 16..27 -> mbox->a3 (4 B aligned, so that four symbols' 48 B lie side by side)
+    asm.nop(4)
+    asm.mov_d_to_r(5, 11)
+    for k, a in enumerate((8, 10, 12, 14, 4, 0)):
+        asm.ld2dw(7, a, mode="inc", unit=0)
+    asm.nop(4)
+    for a in (8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 0, 1):
+        asm.stw_2cell(a, 5, post_inc=True)
+    asm.mov32_r(0x40, "s0")
+
+
+
+def emit_sub_ofdm_rot_slice(
+    asm: ca.CevaAsm,
+    label: str = "sub_ofdm_rot_slice",
+    doubt: bool = False,
+    mbox_a1: int = 0,
+    pat_dmem: int = 0,
+) -> None:
     """
     16-register 2-vector interleaved SIMD OpenOFDM OFDM derotation + 16-QAM hard slicer +
     2-word software-pipelined zero-wrap 4-bit nibble packer!
@@ -511,6 +629,14 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
           low nibble  = even j, high nibble = odd j
           bit0 = (re >= 0), bit1 = (im >= 0), bit2 = (|re| > thr), bit3 = (|im| > thr)
         Trailing 7 nibbles (889..895) are zeroed.
+
+    `doubt=True` (OP_OFDM_ROT_SLICE_DOUBT, dsp_rpc4d.bin only) also marks every carrier whose re or im lies
+    within D of the threshold, D = thr_i32 >> 16 (the plain kernel ignores those 16 bits):
+      doubt_c = sign(int16(w + D)) != sign(int16(w - D)),  w = int16(thr + s - (x ^ s)), s = x >> 15
+    and writes the 112 B (see `_ref_rot_slice_doubt` for the bit order) as 64 B to mbox->a1 (64 B aligned) and
+    48 B to mbox->a3 (4 B aligned); mbox->a2 = 4352 B of scratch
+    (index 0 of it, 32 B aligned: bins are written to +0x880..+0x177f, read up to +0x197f).
+    `pat_dmem` holds the 16-word lane pattern (1 << l) | (1 << (16 + l)).
     """
     asm.label(label)
     asm.vlbf(1, "vps0")                  # Q15: >> 15
@@ -570,6 +696,37 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
     asm.vmovi(2, 3)                      # vc3 = +2
     asm.mov32_r(0x40, "s0")              # 64 B stride (16 bins / vector)
 
+    if doubt:
+        # KD = broadcast({D, D}) -> scratch[16..31] (r5), lane pattern (r6) -> vi4, a14 = out, a13 = doubt scratch
+        asm.shift(6, -16, 11, logical=True)  # a11 = D
+        asm.mov32_r(mbox_a1, "r7")
+        asm.nop(3)
+        asm.shift(11, 16, 12, logical=True)  # a12 = D << 16
+        asm.ldw(7, 14, post_inc=True)        # a14 = mbox->a1 (112 B out)
+        asm.ldw(7, 13, post_inc=False)       # a13 = mbox->a2 (scratch, index 0)
+        asm.mov32_d(64, 15)
+        asm.nop(3)
+        asm.add(11, 12, 0)                   # a0 = {D, D}
+        asm.add(3, 15, 15)                   # a15 = scratch_dmem + 64
+        asm.nop(4)
+        asm.vmova_a0_vc0()
+        asm.mov_d_to_r(5, 15)                # r5 = &KD
+        asm.mov32_r(pat_dmem, "r6")          # r6 = &pattern
+        asm.nop(1)
+        asm.vfill(0, "vi0")
+        asm.vlddw(6, "vi4", mode="none", unit=1)
+        asm.nop(2)
+        asm.vstdw("vi0", 5, mode="none")
+
+    def _set_doubt_ptr(first_idx: int) -> None:
+        # r2 = &dscr[first_idx] - 128 B: the loop stores pair k-1 while it works on pair k
+        asm.mov32_d(first_idx * 4 - 128, 12)
+        asm.nop(4)
+        asm.add(13, 12, 12)
+        asm.nop(4)
+        asm.mov_d_to_r(2, 12)
+        asm.nop(2)
+
     def _emit_2vec_pass(pass_tag: str, n_pairs: int) -> None:
         """
         Packed 16-bit SIMD derotation + 16-QAM slicer (37 pkts/pair vs 57 pkts/pair!).
@@ -583,12 +740,22 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
         asm.nop(3)
         endl = f"{label}_vec_{pass_tag}"
         asm.bkrep(endl)
-        # Load & complex-derotate A (vi1) and B (vi7), step vi11 *= exp(+j*32*dg)
-        asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(4, "vi2", mode="none", unit=1))
-        asm.pkt(ca.enc_va_vmpyxp_conj("vi0", "vi11", "vi1"), ca.enc_vlddw(0, "vi6", mode="s0", unit=0))
-        asm.vmpyxp_conj("vi6", "vi11", "vi7")             # vi7 = z_rot_B
-        asm.vmpyxp_conj("vi11", "vi2", "vi11")            # vi11 *= conj(drot_32)
-        asm.nop(2)                                        # dist(vi1 -> VB) = 5!
+        if doubt:
+            # The doubt of pair k-1 ends here: vi3 = A's masks, vo1 = B's, vi4 = pattern (loaded at the end)
+            asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(4, "vi2", mode="none", unit=1),
+                    ca.enc_vb_alu("vand", "vi3", "vi4", "vi3"))
+            asm.pkt(ca.enc_va_vmpyxp_conj("vi0", "vi11", "vi1"), ca.enc_vlddw(0, "vi6", mode="s0", unit=0))
+            asm.pkt(ca.enc_va_vmpyxp_conj("vi6", "vi11", "vi7"), ca.enc_vlddw(5, "vi0", mode="none", unit=0))  # vi0 = KD
+            asm.vmpyxp_conj("vi11", "vi2", "vi11")
+            asm.pkt(ca.enc_vstdw("vi3", 2, mode="s0"), ca.enc_vb_alu("vand", "vo1", "vi4", "vo1"))
+            asm.vstdw("vo1", 2, mode="s0")
+        else:
+            # Load & complex-derotate A (vi1) and B (vi7), step vi11 *= exp(+j*32*dg)
+            asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(4, "vi2", mode="none", unit=1))
+            asm.pkt(ca.enc_va_vmpyxp_conj("vi0", "vi11", "vi1"), ca.enc_vlddw(0, "vi6", mode="s0", unit=0))
+            asm.vmpyxp_conj("vi6", "vi11", "vi7")             # vi7 = z_rot_B
+            asm.vmpyxp_conj("vi11", "vi2", "vi11")            # vi11 *= conj(drot_32)
+            asm.nop(2)                                        # dist(vi1 -> VB) = 5!
         # Packed 16-bit sign masks {sr, si} in {0, -1} (1 cycle/vec via VB.vshiftw!)
         asm.vshiftw("vi1", 0, "vi3", logical=False)       # 0: vi3 = {sr_A, si_A}
         asm.vshiftw("vi7", 0, "vi9", logical=False)       # 1: vi9 = {sr_B, si_B}
@@ -599,6 +766,39 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
         asm.vadd16("vo2", "vi9", "vo0")                   # 6: vo0 = thr + sB
         asm.vadd16("vi3", "vo3", "vi3")                   # 7: vi3 = {b0_A, b1_A}
         asm.vsub16("vi5", "vi4", "vi5")                   # 8: vi5 = thr - |A| (sign bit = {b2,b3})
+        if doubt:
+            # Same slicer, with w_A kept in vi5 until 14 and w_B in vi2 until the next load; the doubt fills
+            # the old nops: vaddsub16(w, KD) -> sign(w+D) ^ sign(w-D) -> 16-bit masks -> & pattern
+            asm.vsub16("vo0", "vi10", "vi2")              # 9: vi2 = w_B = thr - |B|
+            asm.vadd16("vi9", "vo3", "vi9")               # 10
+            asm.vshiftw("vi5", 0, "vi8", logical=True)    # 11: vi8 = {b2_A, b3_A}
+            asm.vshiftw("vi2", 0, "vo1", logical=True)    # 12: vo1 = {b2_B, b3_B}
+            asm.vaddsub16("vi5", "vi0", "vi1", "vi7")     # 13: A: w+D, w-D
+            asm.vshiftw("vi8", 3, "vi5", logical=True)    # 14
+            asm.vshiftw("vo1", 3, "vo0", logical=True)    # 15
+            asm.vaddsub16("vi2", "vi0", "vi8", "vo1")     # 16: B: w+D, w-D
+            asm.vadd16("vi5", "vi3", "vi5")               # 17
+            asm.vadd16("vo0", "vi9", "vo0")               # 18
+            asm.vxor("vi1", "vi7", "vi3")                 # 19: A: sign bits = doubt
+            asm.vshift("vi5", 0, "vi4", logical=True)     # 20
+            asm.vshift("vo0", 0, "vi10", logical=True)    # 21
+            asm.vshift("vi5", 2, "vi5", logical=True)     # 22
+            asm.vshift("vo0", 2, "vo0", logical=True)     # 23
+            asm.vxor("vi8", "vo1", "vo1")                 # 24: B: sign bits = doubt
+            asm.vshift("vi5", 1, "vi5", logical=True)     # 25
+            asm.vshift("vo0", 1, "vo0", logical=True)     # 26
+            asm.vshiftw("vi3", 0, "vi3", logical=False)   # 27: A: {0,-1} masks (vc0=-15)
+            asm.vadd32("vi5", "vi4", "vi4")               # 28
+            asm.vadd32("vo0", "vi10", "vo0")              # 29
+            asm.pkt(ca.enc_vstdw("vi4", 1, mode="s0"), ca.enc_vb_vshiftw("vo1", 0, "vo1", logical=False))  # 30
+            asm.label(endl)
+            asm.pkt(ca.enc_vstdw("vo0", 1, mode="s0"), ca.enc_vlddw(6, "vi4", mode="none", unit=1))        # 31
+            asm.nop(2)
+            # The last pair's doubt
+            asm.vand("vi3", "vi4", "vi3")
+            asm.pkt(ca.enc_vstdw("vi3", 2, mode="s0"), ca.enc_vb_alu("vand", "vo1", "vi4", "vo1"))
+            asm.vstdw("vo1", 2, mode="s0")
+            return
         asm.vsub16("vo0", "vi10", "vo0")                  # 9: vo0 = thr - |B|
         asm.vadd16("vi9", "vo3", "vi9")                   # 10: vi9 = {b0_B, b1_B}
         asm.vshiftw("vi5", 0, "vi5", logical=True)        # 11: vi5 = {b2_A, b3_A} (dist=3!)
@@ -639,6 +839,8 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
     asm.nop(4)
     asm.mov_d_to_r(1, 9)                 # r1 = &scratch[1024]
     asm.nop(2)
+    if doubt:
+        _set_doubt_ptr(1024)
     _emit_2vec_pass("hi", 15)
 
     # Pass 1B: Negative carriers (bins 544..1023 = 30 vecs = 15 pairs) -> scratch[544..1023] (+2176 B)
@@ -654,7 +856,11 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
     asm.mov_d_to_r(0, 10)                # r0 = &z_mrc[544]
     asm.mov_d_to_r(1, 11)                # r1 = &scratch[544]
     asm.nop(2)
+    if doubt:
+        _set_doubt_ptr(544)
     _emit_2vec_pass("lo", 15)
+    if doubt:
+        _emit_doubt_pack(asm, mbox_a1)
 
     # Part 2: Pure-SIMD 32B-aligned vu0||vu1 + VB.vtransdw{4dw,2op} nibble packer (~500 pkts vs ~1850 pkts!)
     #   base_align = base_f & ~7 (32B aligned!), r = base_f & 7 (0..7 nibbles).
@@ -1005,6 +1211,131 @@ def _ref_rot_slice(
         else:
             out[j >> 1] |= (b << 4)
     return bytes(out)
+
+
+def _ref_rot_slice_doubt(
+    z_mrc: list[tuple[int, int]],
+    rot_hi: tuple[int, int],
+    rot_lo: tuple[int, int],
+    thr: int,
+    base_f: int,
+    d: int,
+    drot_32: tuple[int, int] = (32767, 0),
+) -> bytes:
+    """
+    The 112 B of OP_OFDM_ROT_SLICE_DOUBT. Carrier j is bin k = j + (base_f & 7) from base_align = base_f & ~7:
+    word k >> 5, bit ((base_align + k) & 15) | (k & 16). The bit is set when re or im is within d of thr:
+    sign(int16(w + d)) != sign(int16(w - d)) with w = int16(thr + s - (x ^ s)), s = -1 for x < 0.
+    Bins of the 896 that are no carrier (k < r, k >= r + 889) are real bins too, with their own doubt.
+    """
+    rot_hi_tbl: list[tuple[int, int]] = []
+    r = rot_hi
+    for _ in range(15):
+        rot_hi_tbl.append(r)
+        r = _cmul_conj_q15(r, drot_32)
+    rot_lo_tbl: list[tuple[int, int]] = []
+    r = rot_lo
+    for _ in range(15):
+        rot_lo_tbl.append(r)
+        r = _cmul_conj_q15(r, drot_32)
+
+    def doubt_c(x: int) -> int:
+        s = -1 if x < 0 else 0
+        w = _wrap16(_wrap16(thr + s) - _wrap16(x ^ s))
+        return 1 if ((_wrap16(w + d) < 0) != (_wrap16(w - d) < 0)) else 0
+
+    base_align = base_f & ~7
+    out = bytearray(112)
+    for k in range(896):
+        f = (base_align + k) & 1023
+        rot = rot_hi_tbl[f >> 5] if f < 512 else rot_lo_tbl[(f - 544) >> 5]
+        re, im = _cmul_conj_q15(z_mrc[f], rot)
+        if doubt_c(re) | doubt_c(im):
+            bit = ((base_align + k) & 15) | (k & 16)
+            out[4 * (k >> 5) + (bit >> 3)] |= 1 << (bit & 7)
+    return bytes(out)
+
+
+def doubt_pattern_words() -> list[int]:
+    return [(1 << l) | (1 << (16 + l)) for l in range(16)]
+
+
+def verify_rot_slice_doubt(seed: int = 7, quiet: bool = False) -> tuple[int, int]:
+    """
+    OP_OFDM_ROT_SLICE_DOUBT against the plain kernel and `_ref_rot_slice_doubt` (strict timing).
+    Returns (plain_pkts, doubt_pkts) for sh=0.
+    """
+    import random
+    rng = random.Random(seed)
+    mbox_a1, pat = 0x0002C000, 0x0001FC00
+    dscr0, dout = 0x00027780, 0x0002B000
+
+    def build(doubt: bool) -> list[int]:
+        a = ca.CevaAsm(0x000002D0)
+        a.sp_init_dmem()
+        a.vec_init(enable_stride=True, include_modg=True)
+        a.mov32_d(0x20000, 0)
+        a.nop(4)
+        a.call_label("sub")
+        a.nop(2)
+        a.halt()
+        emit_sub_ofdm_rot_slice(a, label="sub", doubt=doubt, mbox_a1=mbox_a1, pat_dmem=pat)
+        return a.finalize()[1]
+
+    w_plain, w_doubt = build(False), build(True)
+
+    def _pack_iq(arr: list[tuple[int, int]]) -> bytes:
+        return b"".join(struct.pack("<hh", re, im) for re, im in arr)
+
+    res = (0, 0)
+    for trial in range(6):
+        amp = (4000, 6000, 12000, 3000, 20000, 9000)[trial]
+        z = [(rng.randint(-amp, amp), rng.randint(-amp, amp)) for _ in range(1024)]
+        if trial == 0:
+            z[581], z[582], z[583] = (0, 0), (-1, 0), (0, -1)
+            z[444], z[445] = (32767, -32768), (-32768, 32767)
+        ang = rng.uniform(-3.1, 3.1)
+        cs_q = int(round(math.cos(ang) * 32767.0))
+        sn_q = int(round(math.sin(ang) * 32767.0))
+        rot_hi, rot_lo = (cs_q, sn_q), (-cs_q, -sn_q)
+        hi_u = (rot_hi[0] & 0xFFFF) | ((rot_hi[1] & 0xFFFF) << 16)
+        lo_u = (rot_lo[0] & 0xFFFF) | ((rot_lo[1] & 0xFFFF) << 16)
+        thr = (2850, 1900, 5200, 700, 9000, 3300)[trial]
+        d = (285, 190, 0, 70, 2000, 1)[trial]
+        da = rng.uniform(-0.3, 0.3)
+        drot = (int(round(math.cos(da) * 32767.0)), int(round(-math.sin(da) * 32767.0)))
+        dr_u = (drot[0] & 0xFFFF) | ((drot[1] & 0xFFFF) << 16)
+        for sh in (-37, -13, -6, -5, 0, 3, 20, 33):
+            base_f = (1 + sh - 444) & 1023
+            for t_drot, t_u in (((32767, 0), 0), (drot, dr_u)):
+                got = []
+                for words, dbt in ((w_plain, False), (w_doubt, True)):
+                    sim = cs.CevaSim(words, base_addr=0x000002D0, strict_timing=True)
+                    sim.load_bytes(0x21000, _pack_iq(z))
+                    sim.load_bytes(0x20000, struct.pack("<8I", 0x21000, 0x22000, 0x24000, hi_u, lo_u,
+                                                        thr | (d << 16), base_f, t_u))
+                    sim.load_bytes(pat, struct.pack("<16I", *doubt_pattern_words()))
+                    sim.load_bytes(mbox_a1, struct.pack("<3I", dout, dscr0, dout + 0x104))
+                    sim.load_bytes(dscr0, bytes(rng.getrandbits(8) for _ in range(0x1980)))
+                    sim.load_bytes(dout, bytes(0x140))
+                    n = sim.run(max_packets=100000)
+                    got.append((sim.dump_bytes(0x22000, 448), sim.dump_bytes(dout, 64) + sim.dump_bytes(dout + 0x104, 48), n))
+                exp_nib = _ref_rot_slice(z, rot_hi, rot_lo, thr, base_f, drot_32=t_drot)
+                exp_dbt = _ref_rot_slice_doubt(z, rot_hi, rot_lo, thr, base_f, d, drot_32=t_drot)
+                assert got[0][0] == exp_nib, f"plain rot_slice mismatch sh={sh}"
+                assert got[1][0] == exp_nib, f"rot_slice_doubt nibbles differ sh={sh} trial={trial}"
+                bad = sum(bin(a ^ b).count("1") for a, b in zip(got[1][1], exp_dbt))
+                assert bad == 0, f"rot_slice_doubt: {bad}/896 doubt bits wrong (sh={sh}, trial={trial}, d={d})"
+                if sh == 0 and t_u == 0 and trial == 0:
+                    res = (got[0][2], got[1][2])
+        if not quiet:
+            nb = sum(bin(b).count("1") for b in exp_dbt)
+            print(f"[PASS] sub_ofdm_rot_slice_doubt trial {trial} (thr={thr}, D={d}): nibbles + 896 doubt bits "
+                  f"bit-exact over 8 shifts x 2 slopes ({nb} set at sh=33)")
+    if not quiet:
+        print(f"[PASS] rot_slice {res[0]} pkts, rot_slice_doubt {res[1]} pkts (+{res[1]-res[0]}, "
+              f"+{(res[1]-res[0])/624.0:.2f} us @ 624 MHz per symbol)")
+    return res
 
 
 def verify_ofdm_kernels() -> None:

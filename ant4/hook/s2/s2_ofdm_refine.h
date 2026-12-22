@@ -427,8 +427,8 @@ static S2_DEMOD_NOINLINE int s2_ofdm_refine_prep(const struct s2_ofdm_refine *r,
         pkt->dl_iq[2 * i + 1] = s2_clamp_i16((int32_t)((float)((int32_t)x >> 16) * k));
     }
 
-    /* Power, inner points and error of the sampled cells */
-    uint32_t pw = 0u, err = 0u, inner = 0u;
+    /* Power, points on the axes (as s2_ofdm_demod_prep_slice_dg since 67d9f44) and error of the sampled cells */
+    uint32_t pw = 0u, err = 0u, axes = 0u;
     const uint32_t thr2 = (uint32_t)thr * 0x10001u, in2 = (uint32_t)p_in * 0x10001u, out2 = (uint32_t)p_out * 0x10001u;
     const uint8_t *at = r->data;
     v += 27;
@@ -439,7 +439,9 @@ static S2_DEMOD_NOINLINE int s2_ofdm_refine_prep(const struct s2_ofdm_refine *r,
         const uint32_t n = s2_refine_point(x, thr2, in2, out2, &size), e = s2_refine_less(size, n);
         pw    += s2_refine_smuad(x, x);
         err   += s2_refine_smuad(e, e);
-        inner += (n == in2);
+        const int32_t xr = (int32_t)(int16_t)x, xi = (int32_t)x >> 16;
+        const int32_t ar = (xr < 0) ? -xr : xr, ai = (xi < 0) ? -xi : xi;
+        axes  += ((ar < ai ? ar : ai) * 241 < (ar > ai ? ar : ai) * 100);
     }
     const float k = 65536.0f / ((float)S2_OFDM_POST_DATA_N * avg), mean_err = (float)err * k;
     if (d->evm_avg < 0.0f) d->evm_avg = mean_err;
@@ -448,10 +450,10 @@ static S2_DEMOD_NOINLINE int s2_ofdm_refine_prep(const struct s2_ofdm_refine *r,
     pkt->magic     = S2_OFDM_SYM_PKT_MAGIC;
     pkt->ph        = ph;
     pkt->flags     = (uint8_t)(S2_OFDM_SYM_FLAG_GOOD | S2_OFDM_SYM_FLAG_2ANT_MRC | S2_OFDM_SYM_FLAG_4ANT_MRC |
-                               (d->need_lock_flag ? S2_OFDM_SYM_FLAG_LOCK_RESET : 0u));
+                               S2_OFDM_SYM_FLAG_AXES | (d->need_lock_flag ? S2_OFDM_SYM_FLAG_LOCK_RESET : 0u));
     d->need_lock_flag = 0u;
     pkt->sym_idx   = sym_idx;
-    pkt->inner_q15 = (uint16_t)((inner * 32768u) / S2_OFDM_POST_DATA_N);
+    pkt->inner_q15 = (uint16_t)(int16_t)((((int32_t)(2u * axes) - (int32_t)S2_OFDM_POST_DATA_N) * 32767) / (int32_t)S2_OFDM_POST_DATA_N);
     pkt->evm_q15   = (uint16_t)((mean_err > 1.99f) ? 65535u : (uint32_t)(mean_err * 32768.0f));
     pkt->band_pwr  = (d->bpwr_ref > 0.0f) ? (float)pw * k * d->bpwr_ref : bpwr;
     pkt->reserved  = 0u;

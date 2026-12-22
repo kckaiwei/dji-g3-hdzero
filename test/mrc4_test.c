@@ -51,6 +51,11 @@ static double gain(const uint32_t w[6], const double g[4], const double deg[4], 
 
 int main(void)
 {
+    CHECK(ap_mrc4_noise_var(64u, 64u) == 5u);
+    CHECK(ap_mrc4_noise_var(64u, 60u) == 9u);
+    CHECK(ap_mrc4_noise_var(64u, 0u) == 69u);
+    CHECK(ap_mrc4_noise_var(64u, 65u) == 5u);
+
     const double g0[4] = { 10, 14, 8, 5 }, d0[4] = { 0, 73, -141, 162 };
     const double g1[4] = { 10, 1, 8, 5 },  d1[4] = { 0, 73, -141, 162 };     /* the strongest one in the shade */
     ap_mrc4_t m;
