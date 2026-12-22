@@ -61,10 +61,13 @@ static inline int beam_both(beam_t *b, beam_other_t *o, uint64_t t) {
     beam_seen(&o->b, t);
     return o->b.steady >= BEAM_OTHER ? beam_swap(b, o) : 0;
 }
+/* How far a refresh may be from the one that it is told by: with 90 against 100 Hz less than between 60 and 100 */
+static inline double beam_near(double a, double b) { const double d = 0.45 * fabs(a - b); return d < 2500.0 ? d : 2500.0; }
 /* The same from two syncs in a row, `d` us apart, the second at t */
 static inline int beam_vote(beam_t *b, beam_other_t *o, uint64_t t, double d) {
     const double e = fabs(d - beam_nominal(b)), x = fabs(d - beam_nominal(&o->b));
-    o->votes = x < 2500.0 && e > 2500.0 ? o->votes + 1 : 0;
+    const double near = beam_near(beam_nominal(b), beam_nominal(&o->b));
+    o->votes = x < near && e > near ? o->votes + 1 : 0;
     if (o->votes < BEAM_STEADY / 2) return 0;
     o->b.period = 0.0;
     beam_seen(&o->b, t);
@@ -73,7 +76,7 @@ static inline int beam_vote(beam_t *b, beam_other_t *o, uint64_t t, double d) {
 /* The refresh that syncs in a row show, against the one wanted: did the panel take it? `was`: the one before */
 static inline int beam_took(const double *t, int n, double T, double was) {
     int old = 0;
-    if (fabs(T - was) < 2500.0) return 1;                      /* cannot be told */
+    if (fabs(T - was) < 500.0) return 1;                       /* cannot be told */
     for (int i = 1; i < n; i++) old += fabs(t[i] - t[i - 1] - was) < fabs(t[i] - t[i - 1] - T);
     return 2 * old < n - 1;
 }

@@ -331,6 +331,10 @@ static inline void s2_dem_weights_loaded(void)
     g_dem_wd_acc  = g_dem_bake_acc - old;
 }
 
+/* 1: this image can send a chunk in parts, sliced one bank sooner (S2_DEMOD_PART_SHIFT in s2_usb_proto.h), if it is asked to */
+#ifndef S2_DEM_PARTS
+#define S2_DEM_PARTS 0
+#endif
 #ifndef S2_DEM_DELAY
 #define S2_DEM_DELAY 0      /* banks of 4 symbols that wait for their weights: 0, or 2..3 ("Steadier picture in motion") */
 #endif
@@ -1179,6 +1183,29 @@ static int s2_demod_flush_rot_slice(volatile struct s2_dsp_rpc_mbox *mb, uint32_
     cm7_dsb();
     return dsp_rpc_usb4(mb, S2_DSP_OP_EXEC_BATCH, DEM_DMEM_BATCH, nc, DEM_SRAM_BATCH, DEM_DMEM_BATCH_SZ);
 }
+
+#if S2_DEM_PARTS
+#include "s2/s2_parts.h"
+#define S2_DEM_PART_SPARE 1620u     /* samples (60 us): four symbols' slicing (~8.4 us each), the call and the USB start */
+
+/* Banks *out .. done-1 are sliced: start one USB transfer with what of them is whole parts, up to the end of their chunk.
+ * With the last one still under way they wait for the next bank, but never so long that a buffer comes round again. */
+static int s2_demod_send_parts(const uint32_t tx_buf[3], uint32_t *out, uint32_t done, uint32_t part)
+{
+    const uint32_t at = *out, n = s2_parts_next(at, done, part);
+    if (!n) return 0;
+    (void)s2_dwc3_poll(&g_usb);
+    if (g_usb.ep1_in_busy && s2_parts_may_wait(at, done)) return g_usb.configured ? 0 : -2;
+    uint32_t spins = 40000000u;
+    while (g_usb.ep1_in_busy && g_usb.configured && --spins) (void)s2_dwc3_poll(&g_usb);
+    if (g_usb.ep1_in_busy || !g_usb.configured) return -2;
+    cm7_dsb();
+    const uint32_t bank_sz = 4u * (uint32_t)sizeof(struct s2_ofdm_sym_pkt);     /* 1920 B: only eight end without a short packet */
+    if (s2_dwc3_bulk_tx_start(&g_usb, tx_buf[(at >> 3) % 3u] + (at & 7u) * bank_sz, n * bank_sz) != 0) return -1;
+    *out = at + n;
+    return 0;
+}
+#endif
 
 /* Hand a bank to the CP for following (s2_cp_follow.h): its pilots are in GPRE(gs), the rest goes into the request */
 static void s2_cp_follow_request(uint32_t gs, const struct s2_dem_bank_meta *bm, int32_t shift, float avg_g,
@@ -3054,6 +3081,12 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         const uint32_t ring_mask    = ring_samps - 1u;
         const uint32_t tx_buf[3]    = { 0x73300000u, 0x73304000u, 0x73308000u };
         const uint32_t tx_chunk_sz  = 32u * (uint32_t)sizeof(struct s2_ofdm_sym_pkt);
+#if S2_DEM_PARTS
+        /* S2_DEMOD_PARTS (s2_usb_proto.h): a chunk goes out in parts, each as soon as it is sliced */
+        const uint32_t part_ask     = (c->a1 >> S2_DEMOD_PART_SHIFT) & S2_DEMOD_PART_MASK;
+        const uint32_t part_banks   = (part_ask == 1u || part_ask == 2u || part_ask == 4u) ? part_ask : 0u;
+        uint32_t       parts_out    = 0u;       /* banks sent so far, over all chunks */
+#endif
         const uint32_t batch_samps  = 4u * stride;
 
         s2_ofdm_demod_init(&g_ofdm_dem, (int)ants);
@@ -3110,6 +3143,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                      (catchup ? S2_DEMOD_RSP_CATCHUP : 0u) | (keepsh ? S2_DEMOD_RSP_KEEP_SHIFT : 0u) |
                      (g_ofdm_dem.slip ? S2_DEMOD_RSP_SLIP : 0u) | (g_ofdm_dem.level ? S2_DEMOD_RSP_LEVEL : 0u) |
                      (hold ? S2_DEMOD_RSP_GAIN_HOLD : 0u);
+#if S2_DEM_PARTS
+        if (part_banks) rsp.v1 = part_banks * 4u * (uint32_t)sizeof(struct s2_ofdm_sym_pkt);
+#endif
         send_rsp(&rsp);
 
         /* Stage 2: Pre-stream autonomous warm-start */
@@ -3419,6 +3455,24 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     s2_keep_detected(&kp, do_auto_fe ? fe.nco_hz : 0);
                 }
 
+#if S2_DEM_PARTS
+                if (part_banks) {
+                    /* The bank that the AP has just worked on is sliced now, not at the beginning of the next bank's batch,
+                     * unless that bank is there already: then there is no time for it, and the batch does it as ever. */
+                    const uint32_t wp    = s2_rxdfe_write_ptr();
+                    const uint32_t there = (((wp - rx_ring_base) >> 3) - rd_samp) & ring_mask;
+                    uint32_t done = k * 8u + b;                         /* banks before this one */
+                    if (there < batch_samps - S2_DEM_PART_SPARE) {
+                        drc = s2_demod_flush_rot_slice(mb, prev_b);
+                        if (drc != 0) { stream_err = drc; break; }
+                    } else if (g_dem_bank[prev_b].need_rot_slice && done > 0u) {
+                        done--;
+                    }
+                    drc = s2_demod_send_parts(tx_buf, &parts_out, done, part_banks);
+                    if (drc != 0) { stream_err = drc; break; }
+                    sent_chunks = parts_out >> 3;
+                } else
+#endif
                 /* At b == 1 of chunk k >= 1, DSP just finished the final ROT_SLICE (b=7) of chunk k-1
                  * directly into tx_buf[(k-1)%3] -> kick async USB 3.0 TX with ZERO flush stall! */
                 if (k >= 1u && b == 1u) {
@@ -3696,6 +3750,13 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             }
             if (drc != 0) {
                 stream_err = drc;
+#if S2_DEM_PARTS
+            } else if (part_banks) {
+                while (stream_err == 0 && parts_out < chunks_done * 8u) {
+                    stream_err = s2_demod_send_parts(tx_buf, &parts_out, chunks_done * 8u, 1u);
+                }
+                sent_chunks = parts_out >> 3;
+#endif
             } else {
                 uint32_t u_spins = 40000000u;
                 while (g_usb.ep1_in_busy && g_usb.configured && --u_spins) {

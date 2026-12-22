@@ -186,7 +186,7 @@ c++ -std=c++20 -O2 -w -Iview -I"$FP/tools" -I"$FP/dsp" -I"$FP" -I"$FP/dsp/hdz" t
 
 This runs the receiver `v4`. For `Flown` or `v3`, add `"-DRX_NAME(x)=ofdm_flown_##x" -include view/ofdm_rx_names.h` (or `ofdm_v3_##x`) to the last `c++`. All three end with `RESULT: ALL PASS`.
 
-The rules that need no radio have small tests of their own in `test/` (`agc`, `band_memo`, `engine_select`, `cp_follow`, `genlock`, `panel_first`, `rx_select`, `pair`, `mrc4`, `mend`, `conceal`, `record`, `record_stop`, `record_cells`, `cells`, `rec_times`, `movtime`, `hud_warn`, `osd_font`, `osd_text`, `scan_pick`, `block_late`, `one_view`, `revive`, `s2_stop`); the first lines of most say how to build them. `genlock_test.c` simulates the way from the air to the panel.
+The rules that need no radio have small tests of their own in `test/` (`agc`, `band_memo`, `engine_select`, `cp_follow`, `genlock`, `panel_first`, `rx_select`, `pair`, `mrc4`, `mend`, `conceal`, `record`, `record_stop`, `record_cells`, `cells`, `rec_times`, `movtime`, `hud_warn`, `osd_font`, `osd_text`, `scan_pick`, `block_late`, `one_view`, `revive`, `s2_stop`, `parts`); the first lines of most say how to build them. `genlock_test.c` simulates the way from the air to the panel.
 
 ### Offline Capture & Replay
 

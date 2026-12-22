@@ -28,7 +28,7 @@
     "opens the last channel after power-on (can be turned off)",
     "adds OPENOFDM to Select Aircraft, a channel selector to Apps and a status row to Home"
   ],
-  "assets": ["assets/icon.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin", "assets/ap_ofdm.bin", "assets/ap_ofdm4.bin", "assets/cp_ofdm4.bin", "assets/dsp_rpc4.bin", "assets/ap_ofdm4f2.bin", "assets/cp_ofdm4f2.bin", "assets/cp_ofdm4g2.bin", "assets/ap_ofdm4fl2.bin", "assets/ap_ofdm4u3.bin", "assets/cp_ofdm4u2.bin", "assets/ap_ofdm4s2.bin", "assets/cp_ofdm4s2.bin", "assets/ap_ofdm4sl2.bin", "assets/ap_ofdm4h2.bin", "assets/ap_ofdm4hl2.bin", "assets/ap_ofdm4sh2.bin", "assets/ap_ofdm4shl2.bin"],
+  "assets": ["assets/icon.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin", "assets/ap_ofdm.bin", "assets/ap_ofdm4.bin", "assets/cp_ofdm4.bin", "assets/dsp_rpc4.bin", "assets/ap_ofdm4f2.bin", "assets/cp_ofdm4f2.bin", "assets/cp_ofdm4g2.bin", "assets/ap_ofdm4fl2.bin", "assets/ap_ofdm4u3.bin", "assets/cp_ofdm4u2.bin", "assets/ap_ofdm4s2.bin", "assets/cp_ofdm4s2.bin", "assets/ap_ofdm4sl2.bin", "assets/ap_ofdm4h2.bin", "assets/ap_ofdm4hl2.bin", "assets/ap_ofdm4sh2.bin", "assets/ap_ofdm4shl2.bin", "assets/ap_ofdm4p2.bin"],
   "build": {
     "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c", "record.c", "rec_times.c", "movtime.c"] },
     "bins": {

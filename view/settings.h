@@ -19,7 +19,11 @@ typedef struct {
     int aspect;     /* 0 = 16:9 fullscreen (stretched to 1920x1080), 1 = native 1:1 */
     int early;      /* 1 = pictures go to the display while their last rows are still being written */
     int match;      /* 1 = the panel refreshes at the camera's rate (genlock.h) */
-    int direct;     /* 1 = rows are written into the picture that is on the panel */
+    int direct;     /* 1 = rows are written into the picture that is on the panel; 2 = only while it runs at the camera's rate */
+    int radio_part; /* DSP 4 antennas, weights that follow: symbols a USB transfer, 32 (as released), 16, 8 or 4 */
+    int ahead;      /* with match: us that the sync is later than nine in ten pictures need (GL_AHEAD), 0 = as released */
+    int panel90;    /* 1 = match also for 540p90: the panel at 90 Hz */
+    int cpu_awake;  /* 1 = the processor's cores do not fall into deep sleep (/dev/cpu_dma_latency) */
     int lost;       /* 1 = SIGNAL LOST on the last picture after 0.3 s, and only a whole picture ends it */
     int panel_rows; /* with match: the panel reads its rows faster than they come (gl_timing_rows) */
     int match_first; /* with match: the panel is set before the pictures are shown and the recorder starts (panel_first.h) */

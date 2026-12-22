@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "settings.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "dev_conf.h"
@@ -66,6 +67,10 @@ void ofdm_settings_read(const char *path, ofdm_settings_t *s) {
     s->early = 1;
     s->match = 1;
     s->direct = 0;
+    s->radio_part = 32;
+    s->ahead = 0;
+    s->panel90 = 0;
+    s->cpu_awake = 0;
     s->panel_rows = 0;
     s->match_first = 0;
     s->lost = 1;        /* with Warnings */
@@ -104,7 +109,11 @@ void ofdm_settings_read(const char *path, ofdm_settings_t *s) {
     if (get(&c, "diversity", v, sizeof v)) s->diversity = !strncmp(v, "Single", 6) ? 0 : 1;
     FLAG("early", early);
     FLAG("match", match);
-    FLAG("direct", direct);
+    if (get(&c, "direct", v, sizeof v)) s->direct = v[0] == '2' ? 2 : on_flag(v, s->direct);
+    if (get(&c, "radio_part", v, sizeof v)) { const int n = atoi(v); if (n == 4 || n == 8 || n == 16) s->radio_part = n; }
+    if (get(&c, "ahead", v, sizeof v)) { const int us = atoi(v); if (us >= 100 && us <= 3000) s->ahead = us; }
+    FLAG("panel90", panel90);
+    FLAG("cpu_awake", cpu_awake);
     FLAG("panel_rows", panel_rows);
     FLAG("match_first", match_first);
     FLAG("lost", lost);
@@ -169,6 +178,7 @@ int ofdm_dsp4_images(const ofdm_settings_t *s, const char **ap, const char **cp)
     *ap = *cp = 0;
     if (!s->follow && !s->steady) return 0;
     *ap = k_ap[(s->steady ? 4 : 0) | (s->follow_fix ? 2 : 0) | (s->rx_log ? 1 : 0)];
+    if (s->radio_part < 32 && !s->steady && !s->follow_fix && !s->rx_log) *ap = "ap_ofdm4p2.bin";
     *cp = s->steady ? "cp_ofdm4s2.bin" : s->follow_fast ? "cp_ofdm4g2.bin" : "cp_ofdm4f2.bin";
     return 1;
 }

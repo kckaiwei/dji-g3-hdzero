@@ -138,6 +138,18 @@ int main(void) {
     s = with("rec_start=Automatic\n");                       CHECK(s.rec_start == OFDM_REC_START_PICTURE);
     s = with("rec_switch=0\n");                CHECK(s.rec_switch);        /* always: the setting is gone */
     s = both("", "rec_switch=0\n");            CHECK(!s.rec_switch);
+    /* The ways to less latency: nothing without dev.conf, and radio_part takes the firmware that can do it */
+    {
+        const char *ap, *cp;
+        s = with("radio_part=8\nahead=400\npanel90=1\ncpu_awake=1\ndirect=2\n");
+        CHECK(s.radio_part == 32 && !s.ahead && !s.panel90 && !s.cpu_awake && !s.direct);
+        ofdm_dsp4_images(&s, &ap, &cp);        CHECK(strcmp(ap, "ap_ofdm4p2.bin"));
+        s = dev("radio_part=8\nahead=400\npanel90=1\ncpu_awake=1\ndirect=2\n");
+        CHECK(s.radio_part == 8 && s.ahead == 400 && s.panel90 && s.cpu_awake && s.direct == 2);
+        CHECK(ofdm_dsp4_images(&s, &ap, &cp) && !strcmp(ap, "ap_ofdm4p2.bin"));
+        s = dev("radio_part=8\nrx_log=1\n");  ofdm_dsp4_images(&s, &ap, &cp); CHECK(strcmp(ap, "ap_ofdm4p2.bin"));
+        s = dev("radio_part=5\nahead=20\ndirect=1\n"); CHECK(s.radio_part == 32 && !s.ahead && s.direct == 1);
+    }
     printf(fails ? "%d FAILED\n" : "engine_select: ok\n", fails);
     return fails != 0;
 }

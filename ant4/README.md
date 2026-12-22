@@ -82,6 +82,25 @@ additional work for the DSP. After a start or a restart the first 12 packets are
 The setting is **Steadier picture in motion** (off by default). Without the defines all images are the same byte for byte.
 Only simulated, never run on the radio; whether that part of the DSP memory is as quick as the rest is not known.
 
+### A chunk in parts
+
+The radio sent 32 symbols (1.25 ms) at a time, so the first of them lay there for over 1 ms, and a bank of 4 symbols was sliced by the
+DSP's work on the second bank after it. With `S2_DEM_PARTS` and bits 8 to 11 of DEMOD_STREAM's `a1`, a chunk goes out in 2, 4 or 8
+transfers, and a bank is sliced right after the DSP's work on the next one, if there is time left before the bank after that.
+Otherwise it is sliced as before, one bank later. The answer's `v1` tells the host the size; an image that does not know the bits
+says 15,360 bytes, and the host goes on with that.
+
+| File | Change |
+|---|---|
+| `hook/s2/s2_parts.h` | new: which banks the next transfer takes |
+| `hook/ap_ofdm.c` | `S2_DEM_PARTS`; without it the image is the same byte for byte |
+| `hook/s2/s2_usb_proto.h` | the bits |
+| `hook/build_ap_ofdm.py` | target `ap-parts` |
+| `../assets/ap_ofdm4p2.bin` | built with `--toolchain ndk --target ap-parts`, but with clang 19 of Ubuntu in the NDK's place; to be built again with the NDK before a release |
+
+It goes with the CP images `cp_ofdm4f2.bin` and `cp_ofdm4g2.bin`. Off without `radio_part` in `dev.conf`. Never run on the radio: whether the
+DSP has the time for the additional call is not known. Tests: `../test/parts_test.c`, `../test/s2_stop_test.c`.
+
 ### Correct after combining
 
 `../assets/ap_ofdm4h2.bin` is the AP image with `-DS2_AP_REFINE=1` (target `ap-refine`, writes to `follow/ap_ofdm_refine.bin`), built with the window step fix; `follow/ap_ofdm_refine.bin` and `../assets/ap_ofdm4h.bin` as committed are from before it. The weights

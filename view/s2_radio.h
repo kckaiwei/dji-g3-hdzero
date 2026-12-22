@@ -41,6 +41,7 @@ typedef struct {
     int skip_ahead;    /* S2_DEMOD_SKIP_AHEAD (default 1) */
     int agc_peaks;     /* S2_DEMOD_AGC_PEAKS (default 1) */
     int gain_hold_db;  /* S2_GAIN_HOLD_OFF or -15..45 */
+    int part_syms;     /* symbols a USB transfer: 32 (default), or 16, 8, 4 with an AP image that can (S2_DEMOD_PART_SHIFT) */
     int iqmc_mode;     /* 2 = neutral/valid=0 (default), 1 = AUTO_IQMC, 0 = leave L1C untouched */
 } s2_stream_opts_t;
 
@@ -65,7 +66,7 @@ int s2_radio_start(int two_ant, int auto_fe);
 /* Non-blocking mid-stream gain latch (when auto_fe == 0 or manual override). */
 int s2_radio_gain(int gain_db, int two_ant);
 
-/* Pop next 32-symbol chunk (returns pointer to S2_DEMOD_CHUNK_SYMS packets, or NULL on timeout).
+/* Pop next chunk or, with part_syms, part of one (returns pointer to *out_count packets, or NULL on timeout).
  * Pointer stays valid until s2_radio_done(). */
 const struct s2_ofdm_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count);
 void s2_radio_done(void);

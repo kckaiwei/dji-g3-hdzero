@@ -16,6 +16,7 @@ typedef struct { int rows, lines, every; double from, row, sym, dec, pic; } mode
 static const mode_t_ P720 = { 90, 12, 1, 17, 4.544, 39.11, 122, 2983.0 * 1056 / 27 / 7 };
 static const mode_t_ P1080_30 = { 135, 8, 2, 34, 6.06, 39.11, 150, 3409.0 * 1056 / 27 / 4 };
 static const mode_t_ P540_60 = { 67, 16, 1, 38, 3.43, 61.87, 150, 808.1 * 1056 / 17.06667 / 3 };
+static const mode_t_ P540_90 = { 67, 16, 1, 38, 3.43, 39.11, 150, 3125.0 * 1056 / 27 / 11 };
 static const mode_t_ *M = &P720;
 #define ROWS     (M->rows)
 #define PIC_US   (M->pic)
@@ -42,6 +43,11 @@ static double eq_us = 0;          /* a symbol in the equalizer: a block's rows d
 static int stages, batch = 16, row_wake = 4, look = 15;
 static double hook_us = 1000;
 static int naps = 1;              /* the hook sleeps until the radio's next tick after 16 blocks without a pause (hook.c, busy) */
+/* With `part`, the DSP engine: a USB transfer brings that many symbols (S2_DEMOD_PART_SHIFT; 32 is what all images can do).
+ * Counted from ap_ofdm.c, not measured: the DSP takes 119 us for a bank of 4 symbols once it is complete; a bank is sliced by
+ * the DSP's work on the second one after it, or with `soon` right after its work on the next one, for 34 us more. */
+static int part, soon;
+static double ahead;              /* genlock_t.ahead */
 /* How late a block leaves the radio: it packs 7 % faster than the samples come (log: 18.7 + 2.6 of 23 cycles a sample), so
  * what a nap of up to 1 ms leaves behind takes as long as the next 16 blocks to work off */
 static double nap_late(double block, double grid) {
@@ -65,7 +71,7 @@ typedef struct { double mean, p99, top, mid, bot, sync, tail, late, rep, set_s, 
 static res_t run(int lock, int margin, double ppm, double warm, double cut, double hold, int secs, unsigned seed) {
     rs = seed * 7919ULL + 1; for (int i = 0; i < 8; i++) rnd();
     res_t R = { 0 };
-    genlock_t g; memset(&g, 0, sizeof g);
+    genlock_t g; memset(&g, 0, sizeof g); g.ahead = ahead;
     double back = 1e18, as = 0; long an = 0;                    /* after: the mean from 10 s after the cut on */
     beam_t bm; memset(&bm, 0, sizeof bm);
     double vs = rnd() * 10000, per = 9991.92, row = 8.986, shown_from = 0;
@@ -98,6 +104,16 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
                 const int n = (int)(grid / M->sym), i = n - 1 - (int)((block - at) / M->sym);     /* its place in the block */
                 const double first = (batch < n ? batch : n) * (TRACK + TURN);
                 const double out = block + nap_late(block, grid) + UNPACK + first + 2 * WAKE + (i + 1) * EQ;
+                if (r < 0) b_at = out + ex(40); else av[r] = out;
+            }
+        }
+        if (part) {
+            const double BANK = 4 * 39.11, CHUNK = 8 * BANK, phase = gridp / grid * CHUNK, USB = 60, SYM = 6, WAKE = 30;
+            const double ready = soon ? BANK + 119 + 34 : 2 * BANK + 119;       /* the last bank's symbols, after its end */
+            for (int r = -1; r < ROWS; r++) {
+                const double at = air + (M->from + (r < 0 ? M->row - 6.5 : M->row * (r + 1))) * M->sym;
+                const double len = part * 39.11, end = ceil((at - phase) / len) * len + phase;     /* of its part, on the air */
+                const double out = end + ready + USB * part / 32 + 2 * WAKE + (part - floor((end - at) / 39.11)) * SYM;
                 if (r < 0) b_at = out + ex(40); else av[r] = out;
             }
         }
@@ -320,6 +336,35 @@ int main(int ac, char **av) {
         stored = 1e9;
     }
     M = &P720;
+    /* The DSP engine and the ways to less latency of dev.conf (radio_part, direct, ahead, panel90) */
+    row_wake = 1; stored = 5;
+    static const struct { const char *s; int part, soon, direct; double ahead; } LEAD[] = {
+        { "as it is", 32, 0, 0, 0 }, { "radio_part 16", 16, 1, 0, 0 }, { "radio_part 8", 8, 1, 0, 0 }, { "radio_part 4", 4, 1, 0, 0 },
+        { "direct", 32, 0, 1, 0 }, { "radio_part 8, direct", 8, 1, 1, 0 }, { "the same, ahead 400", 8, 1, 1, 400 },
+        { "radio_part 4, direct, ahead 400", 4, 1, 1, 400 }, { "radio_part 8, ahead 400", 8, 1, 0, 400 } };
+    for (int m = 0; m < 2; m++) {
+        double first = 0;
+        for (unsigned i = 0; i < sizeof LEAD / sizeof *LEAD; i++) {
+            M = m ? &P540_90 : &P720; part = LEAD[i].part; soon = LEAD[i].soon; direct = LEAD[i].direct; ahead = LEAD[i].ahead;
+            res_t z = { 0 };
+            for (unsigned k = 0; k < 24; k++) {                 /* where the chunks and the panel's sync fall is chance */
+                const res_t e = run(1, 0, 5, 0, 0, hold, 60, 500 + k);
+                z.mean += e.mean / 24; z.top += e.top / 24; z.mid += e.mid / 24; z.bot += e.bot / 24; z.late += e.late / 24; z.rep += e.rep / 24;
+                CHECK(e.sets >= 1 && e.sets <= 2 && !e.off && !e.hz100, "%s: %d sets", LEAD[i].s, e.sets);
+            }
+            if (!i) first = z.mean;
+            printf("DSP %s, %-32s mean %5.2f (%+.2f) top %5.2f mid %5.2f bottom %5.2f late %.2f%% repeated %.2f%%\n", m ? "540p90" : "720p60", LEAD[i].s,
+                   z.mean, z.mean - first, z.top, z.mid, z.bot, z.late, z.rep);
+            CHECK(!i || z.mean < first - 0.2, "%s gains", LEAD[i].s);
+            CHECK(z.rep < 0.5, "%s: %.2f %% repeated", LEAD[i].s, z.rep);
+        }
+        if (m) {
+            part = 32; soon = direct = 0; ahead = 0;
+            const res_t o = run(0, BEAM_MARGIN, 5, 0, 0, hold, 120, 1); show("DSP 540p90, 100 Hz as it is", o);
+            CHECK(first < o.mean, "the panel at 90 Hz gains");
+        }
+    }
+    M = &P720; part = soon = direct = 0; ahead = 0; row_wake = 4; stored = 1e9;
     int worst = 0; double mx = 0; for (unsigned s = 0; s < 40; s++) { res_t e = run(1, 0, rnd() * 80 - 40, rnd() * 10, 0, hold, 120, 100u + s); if (e.sets > worst) worst = e.sets; if (e.mean > mx) mx = e.mean; CHECK(!e.off, "seed %u", s); }
     printf("40 cameras: at most %d sets, worst mean %.2f ms\n", worst, mx);
     int h, v; gl_timing(PIC_US, 14.82, &h, &v); printf("nominal timing %dx%d: %.2f ppm long\n", h, v, (h * (double)v / BEAM_PIXELS / PIC_US - 1) * 1e6);
