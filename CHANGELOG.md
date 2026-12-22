@@ -34,6 +34,8 @@ Versions marked `-experimental` are test builds: fly them only where losing the 
 - **OPENOFDM has its own picture** in Select Aircraft.
 - **DSP 4 antennas**: the radio's VCO, RX tank and LNA are tuned for the chosen channel instead of fixed for R8
   (earlynerd's 7d250a6).
+- **Range, simulated**: [docs/RANGE.md](docs/RANGE.md) says what limits the DSP engine with a weak signal, and what the
+  `weights` of `dev.conf` that correct after combining would bring in motion. No default changed. `test/range_sim.cpp`.
 - **DSP 4 antennas, radio programs**: earlynerd's newer AP and CP (1d34efe, 67d9f44, e607670, bd6bf91, 87dfa7f, bb55fd9). With no
   signal they no longer overrun: before, the search for a signal took longer than the radio's buffer holds, some 45 times
   in 2 s, and the following weights were switched off. The guard gives them back after 2.6 s without overruns. After a

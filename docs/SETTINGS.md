@@ -59,7 +59,7 @@ everything is as released. A key in `dev.conf` also wins over the same key of th
 | Key | Values (default) | What it does |
 |---|---|---|
 | `engine` | `E3T`, `DSP`, `DSP 4 antennas`, `DSP 4 antennas (upstream)`, `DSP (recommended)` | `DSP`: 2 antennas. `DSP 4 antennas (upstream)`: earlynerd's firmware of `67d9f44` unchanged ([`ant4u/`](../ant4u/README.md)) |
-| `weights` | `Off`, `On`, `Faster` (default with DSP), `On + corrected`, `Faster + corrected`, `Steadier`, `Steadier + corrected`, `Steadier (short)`, `Steadier (short) + corrected` | DSP 4 antennas: how the weights follow, see [TECHNICAL.md](TECHNICAL.md). `Steadier (short)`: the symbols wait 0.31 ms instead of 0.47 ms (`steady=2`), never run on the radio. The raw switches of before (`follow`, `follow_fast`, `steady`, `follow_fix`) work too |
+| `weights` | `Off`, `On`, `Faster` (default with DSP), `On + corrected`, `Faster + corrected`, `Steadier`, `Steadier + corrected`, `Steadier (short)`, `Steadier (short) + corrected` | DSP 4 antennas: how the weights follow, see [TECHNICAL.md](TECHNICAL.md). `Steadier (short)`: the symbols wait 0.31 ms instead of 0.47 ms (`steady=2`), never run on the radio. What they would bring with a weak signal: [RANGE.md](RANGE.md). The raw switches of before (`follow`, `follow_fast`, `steady`, `follow_fix`) work too |
 | `rx_log` | `0`, `1` | With weights that follow: the radio chip's gain, levels and weights in the log. Never run on the radio |
 | `pair` | `0`, `1` | E3T v4, Quad, wide: the best mix of the antennas for every carrier. Never run on the radio |
 | `ant_fast` | `0`, `1` | E3T v4, 4 antennas: new weights every 0.8 ms instead of 1.6 ms. Simulated |
