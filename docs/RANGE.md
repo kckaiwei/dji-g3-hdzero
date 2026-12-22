@@ -55,6 +55,18 @@ settings each time, still and while the transmitter is moved.
 The radio's VCO, RX tank and LNA are now tuned for the chosen channel instead of for R8. How many dB that brings is not known; it should
 show most on the channels furthest from R8, by comparing with v0.2.2 on the same channel.
 
+The radio files behind these settings, rebuilt from this repository with Android NDK r28c (28.2.13676358), are byte for byte the ones
+in `assets/`: this says that they are what the sources say, not that they work on the radio.
+
+| `weights` | AP | CP |
+|---|---|---|
+| `Faster` (default) | `ap_ofdm4f2.bin` (`ap`) | `cp_ofdm4g2.bin` (`cp-fast`) |
+| `Faster + corrected` | `ap_ofdm4h2.bin` (`ap-refine`) | `cp_ofdm4g2.bin` (`cp-fast`) |
+| `Steadier (short) + corrected` | `ap_ofdm4s8h.bin` (`ap-steady8-refine`) | `cp_ofdm4s8.bin` (`cp-steady8`) |
+
+In brackets the target of `ant4/hook/build_ap_ofdm.py --toolchain ndk`. All three also load `dsp_boot.bin` and `dsp_rpc4.bin`, which
+`ant4/dsp/build_dsp.py` rebuilds byte for byte.
+
 ## Not done
 
 - The narrow band (540p60, `E3T` only) lets in about 2 dB less noise than the wide one. `DSP` cannot receive it.
