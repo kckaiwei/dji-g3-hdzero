@@ -69,6 +69,8 @@ void ofdm_settings_read(const char *path, ofdm_settings_t *s) {
     s->direct = 0;
     s->radio_part = 32;
     s->ahead = 0;
+    s->radio_soon = 0;
+    s->trim = 0;
     s->panel90 = 0;
     s->cpu_awake = 0;
     s->panel_rows = 0;
@@ -112,6 +114,8 @@ void ofdm_settings_read(const char *path, ofdm_settings_t *s) {
     if (get(&c, "direct", v, sizeof v)) s->direct = v[0] == '2' ? 2 : on_flag(v, s->direct);
     if (get(&c, "radio_part", v, sizeof v)) { const int n = atoi(v); if (n == 4 || n == 8 || n == 16) s->radio_part = n; }
     if (get(&c, "ahead", v, sizeof v)) { const int us = atoi(v); if (us >= 100 && us <= 3000) s->ahead = us; }
+    FLAG("radio_soon", radio_soon);
+    FLAG("trim", trim);
     FLAG("panel90", panel90);
     FLAG("cpu_awake", cpu_awake);
     FLAG("panel_rows", panel_rows);

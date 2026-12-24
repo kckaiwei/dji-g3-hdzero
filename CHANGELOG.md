@@ -9,6 +9,12 @@ Versions marked `-experimental` are test builds: fly them only where losing the 
   (the radio chip sends 4, 8 or 16 symbols at a time instead of 32, and slices them sooner), `direct=2`, `ahead`, `panel90`
   (540p90 with the panel at 90 Hz) and `cpu_awake`. Together about 2.2 ms less at 720p60 and 5.4 ms less at 540p90 in the simulation
   ([SETTINGS](docs/SETTINGS.md#less-latency)). Never run on the goggles.
+- **Less drift, for the bench**: `trim=1` in `dev.conf`, off. The panel falls behind the camera by a millisecond or more within some
+  minutes; it is set again on the ground, before that shows. With the switches above, 5.7 ms become 2.2 ms over five minutes in the
+  simulation ([SETTINGS](docs/SETTINGS.md#the-panel-drifts)). Never run on the goggles.
+- **Radio chip sooner, for the bench**: `radio_soon=1` in `dev.conf`, off: with `radio_part`, 4 symbols are sliced right after the chip's
+  work on them, if there is time (0.16 ms in the simulation). And `radio_part` alone goes back to slicing early after a hold-up; before, it
+  could stay 0.16 ms slower until the end ([SETTINGS](docs/SETTINGS.md#less-latency)). Never run on the goggles.
 
 ## [v0.2.2] – lossless recording by default, recordings to video in one command
 

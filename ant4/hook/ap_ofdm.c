@@ -1186,7 +1186,7 @@ static int s2_demod_flush_rot_slice(volatile struct s2_dsp_rpc_mbox *mb, uint32_
 
 #if S2_DEM_PARTS
 #include "s2/s2_parts.h"
-#define S2_DEM_PART_SPARE 1620u     /* samples (60 us): four symbols' slicing (~8.4 us each), the call and the USB start */
+static uint32_t g_demod_soon_banks;
 
 /* Banks *out .. done-1 are sliced: start one USB transfer with what of them is whole parts, up to the end of their chunk.
  * With the last one still under way they wait for the next bank, but never so long that a buffer comes round again. */
@@ -3036,6 +3036,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         if (c->a2 == 0u) {
             rsp.status = g_demod_status;
             rsp.v0     = g_demod_chunks;
+#if S2_DEM_PARTS
+            if (c->a1 & S2_DEMOD_PART_SOON) rsp.v0 = g_demod_soon_banks;
+#endif
             rsp.v1     = g_demod_avg_proc_us;
             rsp.v2     = ((g_demod_overruns & 0xffffu) << 16) | (g_demod_max_proc_us & 0xffffu);
             rsp.v3     = ((g_demod_avg_ap_us & 0xffffu) << 16) | (g_demod_avg_dsp_us & 0xffffu);
@@ -3086,6 +3089,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         const uint32_t part_ask     = (c->a1 >> S2_DEMOD_PART_SHIFT) & S2_DEMOD_PART_MASK;
         const uint32_t part_banks   = (part_ask == 1u || part_ask == 2u || part_ask == 4u) ? part_ask : 0u;
         uint32_t       parts_out    = 0u;       /* banks sent so far, over all chunks */
+        const uint32_t part_soon    = (part_banks && ants == 4u && (c->a1 & S2_DEMOD_PART_SOON)) ? 1u : 0u;
+        uint32_t       soon_banks   = 0u;       /* banks worked on right after their own DSP work */
+        uint32_t       took_dsp     = 0u, took_ap = 0u, took_slice = 0u;      /* samples, s2_parts_took() */
 #endif
         const uint32_t batch_samps  = 4u * stride;
 
@@ -3145,6 +3151,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                      (hold ? S2_DEMOD_RSP_GAIN_HOLD : 0u);
 #if S2_DEM_PARTS
         if (part_banks) rsp.v1 = part_banks * 4u * (uint32_t)sizeof(struct s2_ofdm_sym_pkt);
+        if (part_soon) rsp.v2 |= S2_DEMOD_RSP2_PART_SOON;
 #endif
         send_rsp(&rsp);
 
@@ -3427,6 +3434,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
 
                 uint32_t prev_b  = cur_b ^ 1u;
                 uint32_t pkt_axi = tx_addr + (b * 4u) * (uint32_t)sizeof(struct s2_ofdm_sym_pkt);
+#if S2_DEM_PARTS
+                const uint32_t with_slice = g_dem_bank[cur_b].need_rot_slice;
+#endif
                 uint32_t td0 = cm7_cycles();
                 s2_demod_kick_bank_async(mb, cur_b, src0, len0, src1, len1,
                                          4u, stride, cp_skip, ants, ant_word_off, do_shl3,
@@ -3440,14 +3450,29 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                                   tg.prev_bad, g_ap_cp_mrc_on, g_ap_share_q8, overruns, restart_cnt, skip_ah_cnt,
                                   sum_proc_us, sum_ap_us, sum_dsp_us);
                 }
+#if S2_DEM_PARTS
+                const uint32_t prev_open = g_dem_bank[prev_b].ap_pending;
+                const uint32_t ap_cyc0   = ap_cyc;
+#endif
                 (void)s2_demod_ap_process_bank(prev_b, ants, 0, c_tmp, g_tmp, good_tmp,
                                                ph_tmp, bp_tmp, idx_tmp, &slip_sub, &ap_cyc);
+#if S2_DEM_PARTS
+                if (prev_open) took_ap = s2_parts_took(took_ap, ap_cyc - ap_cyc0);
+#endif
                 pi_slip_pend += slip_sub;
                 for (uint32_t gi = 0u; gi < 4u; gi++) if (good_tmp[gi]) good_k++;
 
                 int drc = dsp_wait_done_poll_usb(mb);
                 dsp_cyc += cm7_cycles() - td0;
                 if (drc != 0) { stream_err = drc; break; }
+#if S2_DEM_PARTS
+                if (!with_slice) took_dsp = s2_parts_took(took_dsp, cm7_cycles() - td0);
+                else {                      /* the slicing of the bank before last was in it */
+                    const uint32_t both = s2_parts_took(0u, cm7_cycles() - td0);
+                    const uint32_t only = both > took_slice ? both - took_slice : 0u;
+                    took_dsp = only >= took_dsp ? only : took_dsp - (took_dsp - only + 15u) / 16u;
+                }
+#endif
 
                 if (!g_dem_gtbls_uploaded) {
                     drc = s2_demod_lock_and_gather_bank(mb, cur_b, ants, &dsp_cyc, &ap_cyc);
@@ -3462,11 +3487,35 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     const uint32_t wp    = s2_rxdfe_write_ptr();
                     const uint32_t there = (((wp - rx_ring_base) >> 3) - rd_samp) & ring_mask;
                     uint32_t done = k * 8u + b;                         /* banks before this one */
-                    if (there < batch_samps - S2_DEM_PART_SPARE) {
+                    /* With S2_DEMOD_PART_SOON the bank that the DSP has just worked on too, if there is time for the AP's part:
+                     * not before all three were measured, and never before the bank that comes first */
+                    const int soon = part_soon && took_ap && g_dem_gtbls_uploaded && g_ofdm_dem.weights_valid &&
+                                     s2_parts_soon(there, took_dsp, took_ap, took_slice, batch_samps, g_dem_bank[prev_b].need_rot_slice != 0u);
+                    if (soon || s2_parts_early(there, took_dsp, took_slice, batch_samps)) {
+                        const uint32_t tp0 = cm7_cycles();
+                        const uint32_t cut = g_dem_bank[prev_b].need_rot_slice;
                         drc = s2_demod_flush_rot_slice(mb, prev_b);
                         if (drc != 0) { stream_err = drc; break; }
+                        if (cut) took_slice = s2_parts_took(took_slice, cm7_cycles() - tp0);
                     } else if (g_dem_bank[prev_b].need_rot_slice && done > 0u) {
                         done--;
+                        took_slice = s2_parts_forget(took_slice);
+                    }
+                    if (soon) {
+                        const uint32_t ap_cyc1 = ap_cyc;
+                        int32_t slip_own = 0;
+                        (void)s2_demod_ap_process_bank(cur_b, ants, 0, c_tmp, g_tmp, good_tmp,
+                                                       ph_tmp, bp_tmp, idx_tmp, &slip_own, &ap_cyc);
+                        took_ap = s2_parts_took(took_ap, ap_cyc - ap_cyc1);
+                        pi_slip_pend += slip_own;
+                        for (uint32_t gi = 0u; gi < 4u; gi++) if (good_tmp[gi]) good_k++;
+                        const uint32_t ts0 = cm7_cycles();
+                        const uint32_t cut = g_dem_bank[cur_b].need_rot_slice;
+                        drc = s2_demod_flush_rot_slice(mb, cur_b);
+                        if (drc != 0) { stream_err = drc; break; }
+                        if (cut) took_slice = s2_parts_took(took_slice, cm7_cycles() - ts0);
+                        soon_banks++;
+                        done++;
                     }
                     drc = s2_demod_send_parts(tx_buf, &parts_out, done, part_banks);
                     if (drc != 0) { stream_err = drc; break; }
@@ -3792,6 +3841,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         g_demod_chunks      = sent_chunks;
         g_demod_us          = total_us;
         g_demod_overruns    = overruns;
+#if S2_DEM_PARTS
+        g_demod_soon_banks  = soon_banks;
+#endif
         g_demod_max_proc_us = max_proc_us;
         g_demod_avg_proc_us = (sent_chunks > 0u) ? (sum_proc_us / sent_chunks) : 0u;
         g_demod_avg_ap_us   = (sent_chunks > 0u) ? (sum_ap_us / sent_chunks) : 0u;

@@ -64,7 +64,9 @@ everything is as released. A key in `dev.conf` also wins over the same key of th
 | `panel_rows` | `0`, `1` | With Panel at camera rate: the panel reads its rows faster. Simulated |
 | `direct` | `0`, `1`, `2` | Writes every row into the shown picture. Bench only. `2`: only while the panel runs at the camera's rate, never at its own 100 Hz, where it tears all the time. `2` was never run on the goggles |
 | `radio_part` | `32`, `16`, `8`, `4` | DSP 4 antennas: symbols in one USB transfer, for less latency ([below](#less-latency)). Takes the firmware `ap_ofdm4p2.bin`; not with `Steadier`, `+ corrected` or `rx_log`. Never run on the radio |
+| `radio_soon` | `0`, `1` | With `radio_part`: the radio chip slices 4 symbols right after its work on them instead of after the next 4, whenever it has the time ([below](#less-latency)). Never run on the radio |
 | `ahead` | us, `100` to `3000` (`800`) | With Panel at camera rate: how much sooner than needed a picture is ready for the panel. Less is sooner, and tears or repeats more often. Simulated |
+| `trim` | `0`, `1` | With Panel at camera rate: sets the panel once more, at most 3 times a camera, when it is going to be late or early ([below](#the-panel-drifts)). Only while the OSD says `DISARMED`; the picture is black for a moment each time. Not while DJI's recorder runs. Simulated |
 | `panel90` | `0`, `1` | With Panel at camera rate: the panel at 90 Hz for 540p90, which else runs at 100 Hz. This panel was never given that rate. Simulated |
 | `cpu_awake` | `0`, `1` | Keeps the goggles' processor out of deep sleep while OpenOFDM runs (`/dev/cpu_dma_latency`). Costs battery and heat; the log says whether it was allowed. Never run on the goggles |
 | `gain` | dB (`12`) | The receiver's gain at the start and for the scan |
@@ -87,9 +89,35 @@ are counted from its source, not measured, so take the differences and not the a
 | `radio_part=8`, `direct=2` | 2.77 ms | 3.18 ms |
 | `radio_part=8`, `direct=2`, `ahead=400` | 2.38 ms | 2.81 ms |
 | `radio_part=4`, `direct=2`, `ahead=400` | 2.21 ms | 2.63 ms |
+| the same and `radio_soon=1`, if the chip has the time | 2.05 ms | 2.47 ms |
 
 Try them one at a time, on the bench. `usb2sync` in the log counts from the USB transfer, so it does not show what `radio_part`
 gains: only filming both goggles does.
+
+Whether the radio chip has the time decides what `radio_part` and `radio_soon` gain. Four symbols last 156 us. `radio_part` gains its
+full amount if the DSP's work on them and the slicing take less than about 136 us together, `radio_soon` if they and the AP's part do. The
+firmware measures all three and takes the slower way by itself while they do not fit. The log says at the end how often `radio_soon` was
+used (`sliced right after their own work`) and what the DSP and the AP took for 32 symbols (`ap_avg`).
+
+#### The panel drifts
+
+The table above is for the first minute. The panel's rate cannot be corrected without the picture going black, so it is set a few ppm slow
+on purpose, and the camera's own rate moves by some ppm while it warms up. 5 ppm are 1.5 ms after five minutes, for every row. `trim=1`
+puts that right on the ground, once the rate is better known, and aims at where the rate is going. In flight nothing is done.
+
+Five minutes at 720p60, armed after two, with the camera's rate known from an earlier run; mean of the whole time, simulated:
+
+| Camera's rate moves by | Nothing | `trim=1` | `radio_part=8`, `direct=2`, `ahead=400` | The same and `trim=1` |
+|---|---|---|---|---|
+| 0 | 5.60 ms | 5.14 ms | 2.96 ms | 2.02 ms |
+| 8 ppm slower | 6.40 ms | 4.70 ms | 2.92 ms | 2.26 ms |
+| 8 ppm faster | 5.01 ms | 4.87 ms | 2.45 ms | 2.34 ms |
+
+- How much a real camera drifts was not measured: the 8 ppm are an assumption. The log's `slack` tells how late the sync is, and with `trim`
+  also `soon` (how late it will be in two minutes) and `trims`.
+- It needs Betaflight's OSD element *Disarmed*, and about a minute and a half on the ground to do most of its work.
+- The stored rate being another camera's, or a camera that moves by 15 ppm, and arming after 45 s: with `direct` up to a quarter of the pictures
+  tear on average then, with `trim` or without it.
 
 ## Known problems
 

@@ -119,6 +119,10 @@ _Static_assert(sizeof(struct s2_ofdm_telem) == 128u, "s2_ofdm_telem size");
  * an image that does not know parts (it looks at a1 != 0 only) says 15,360 there and sends chunks. */
 #define S2_DEMOD_PART_SHIFT           8u
 #define S2_DEMOD_PART_MASK            0x0fu
+/* With parts, a1 bit 12: a bank is worked on and sliced right after its own DSP work, not after the next bank's, where the
+ * time allows it. RSP2_PART_SOON says that the image can; the query after the stream then has the number of such banks in v0. */
+#define S2_DEMOD_PART_SOON            (1u << 12)
+#define S2_DEMOD_RSP2_PART_SOON       (1u << 2)
 
 /* Phase C/D compact per-OFDM-symbol demodulated output packet (480 B/sym = 12.27 MB/s @ 25,568 sym/s;
  * 32 symbols = 15,360 B = exact 15 x 1024 B USB 3.0 burst, zero ZLP, 8.5x smaller than FFT stream!). */

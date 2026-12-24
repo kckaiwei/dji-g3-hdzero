@@ -45,9 +45,11 @@ static double hook_us = 1000;
 static int naps = 1;              /* the hook sleeps until the radio's next tick after 16 blocks without a pause (hook.c, busy) */
 /* With `part`, the DSP engine: a USB transfer brings that many symbols (S2_DEMOD_PART_SHIFT; 32 is what all images can do).
  * Counted from ap_ofdm.c, not measured: the DSP takes 119 us for a bank of 4 symbols once it is complete; a bank is sliced by
- * the DSP's work on the second one after it, or with `soon` right after its work on the next one, for 34 us more. */
+ * the DSP's work on the second one after it, or with `soon` right after its work on the next one, for 34 us more,
+ * or with 2 (radio_soon) after its own, in the same time without the bank between. */
 static int part, soon;
 static double ahead;              /* genlock_t.ahead */
+static int trim;                  /* genlock_t.trim */
 /* How late a block leaves the radio: it packs 7 % faster than the samples come (log: 18.7 + 2.6 of 23 cycles a sample), so
  * what a nap of up to 1 ms leaves behind takes as long as the next 16 blocks to work off */
 static double nap_late(double block, double grid) {
@@ -71,7 +73,7 @@ typedef struct { double mean, p99, top, mid, bot, sync, tail, late, rep, set_s, 
 static res_t run(int lock, int margin, double ppm, double warm, double cut, double hold, int secs, unsigned seed) {
     rs = seed * 7919ULL + 1; for (int i = 0; i < 8; i++) rnd();
     res_t R = { 0 };
-    genlock_t g; memset(&g, 0, sizeof g); g.ahead = ahead;
+    genlock_t g; memset(&g, 0, sizeof g); g.ahead = ahead; g.trim = trim;
     double back = 1e18, as = 0; long an = 0;                    /* after: the mean from 10 s after the cut on */
     beam_t bm; memset(&bm, 0, sizeof bm);
     double vs = rnd() * 10000, per = 9991.92, row = 8.986, shown_from = 0;
@@ -109,7 +111,7 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
         }
         if (part) {
             const double BANK = 4 * 39.11, CHUNK = 8 * BANK, phase = gridp / grid * CHUNK, USB = 60, SYM = 6, WAKE = 30;
-            const double ready = soon ? BANK + 119 + 34 : 2 * BANK + 119;       /* the last bank's symbols, after its end */
+            const double ready = soon ? (soon > 1 ? 0 : BANK) + 119 + 34 : 2 * BANK + 119;       /* the last bank's symbols, after its end */
             for (int r = -1; r < ROWS; r++) {
                 const double at = air + (M->from + (r < 0 ? M->row - 6.5 : M->row * (r + 1))) * M->sym;
                 const double len = part * 39.11, end = ceil((at - phase) / len) * len + phase;     /* of its part, on the air */
@@ -128,7 +130,7 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
         double sync = 0; int early = 0;
         const int is_lock = lock && bm.own > 0;       /* the panel does, whether or not it is meant to */
         const double row1 = lock ? g.T0 > 0 && g.h ? gl_next(&g) : 14.58 : row;
-        if (lock) { const double T0 = PIC_US / M->every; const int other = g.T0 != T0; g.every = M->every; gl_begin(&g, T0, b_at); if (other && stored < 1e8) gl_rate(&g, stored); if (!g.set || g.due) { int h, v; (rows_timing ? gl_timing_rows : gl_timing)((gl_period(&g) > 0 ? gl_period(&g) : T0) * gl_slower(&g), M == &P720 ? 177.85 / 12 : ROW_US / M->lines, &h, &v); g.h = h; g.v = v; } }
+        if (lock) { const double T0 = PIC_US / M->every; const int other = g.T0 != T0; g.every = M->every; g.in = M == &P720 ? 177.85 / 12 : ROW_US / M->lines; g.direct = direct; gl_begin(&g, T0, b_at); if (other && stored < 1e8) gl_rate(&g, stored); if (!g.set || g.due) { int h, v; (rows_timing ? gl_timing_rows : gl_timing)((gl_period(&g) > 0 ? gl_period(&g) : T0) * gl_slower(&g), M == &P720 ? 177.85 / 12 : ROW_US / M->lines, &h, &v); g.h = h; g.v = v; } }
         double need = -1e18, t_push = 0;
         for (int r = 0; r < ROWS; r++) {
             const double w = direct ? gl_row_direct(r, M->lines, row1, done[r]) : gl_row(r, M->lines, row1, done[r]);
@@ -341,7 +343,7 @@ int main(int ac, char **av) {
     static const struct { const char *s; int part, soon, direct; double ahead; } LEAD[] = {
         { "as it is", 32, 0, 0, 0 }, { "radio_part 16", 16, 1, 0, 0 }, { "radio_part 8", 8, 1, 0, 0 }, { "radio_part 4", 4, 1, 0, 0 },
         { "direct", 32, 0, 1, 0 }, { "radio_part 8, direct", 8, 1, 1, 0 }, { "the same, ahead 400", 8, 1, 1, 400 },
-        { "radio_part 4, direct, ahead 400", 4, 1, 1, 400 }, { "radio_part 8, ahead 400", 8, 1, 0, 400 } };
+        { "radio_part 4, direct, ahead 400", 4, 1, 1, 400 }, { "the same, radio_soon", 4, 2, 1, 400 }, { "radio_part 8, ahead 400", 8, 1, 0, 400 } };
     for (int m = 0; m < 2; m++) {
         double first = 0;
         for (unsigned i = 0; i < sizeof LEAD / sizeof *LEAD; i++) {
@@ -364,7 +366,26 @@ int main(int ac, char **av) {
             CHECK(first < o.mean, "the panel at 90 Hz gains");
         }
     }
-    M = &P720; part = soon = direct = 0; ahead = 0; row_wake = 4; stored = 1e9;
+    /* Five minutes with a camera that warms up, its rate as it was at the end of the last run: the panel set again on the
+     * ground (trim), armed after two minutes. And with a rate that was another camera's */
+    M = &P720; part = 8; soon = direct = 1; ahead = 400; ground = 0; arms = 120;
+    static const double WARM[] = { 0, 8, -8, 15, -15 };
+    double was_t = 0, is_t = 0;
+    for (int i = 0; i < 5; i++) for (int s = 0; s < 6; s++) {
+        stored = 5 + WARM[i] + (s % 3 - 1) * 2;
+        trim = 0; const res_t x0 = run(1, 0, 5, WARM[i], 0, hold, 300, 700u + s);
+        trim = 1; const res_t x1 = run(1, 0, 5, WARM[i], 0, hold, 300, 700u + s);
+        was_t += x0.mean / 30; is_t += x1.mean / 30;
+        CHECK(x1.late < 2.0 && x1.rep < 0.5 && x1.sets <= 5 && !x1.off && !x1.hz100 && x1.last_set < 121, "trim, %+.0f ppm warm, %u: late %.2f %%, %d sets, the last at %.1f s", WARM[i], 700u + s, x1.late, x1.sets, x1.last_set);
+        if (!s) printf("trim, camera %+3.0f ppm warm: mean %.2f -> %.2f ms, late %.2f -> %.2f %%, sets %d -> %d\n", WARM[i], x0.mean, x1.mean, x0.late, x1.late, x0.sets, x1.sets);
+    }
+    printf("set again on the ground: mean %.2f -> %.2f ms\n", was_t, is_t);
+    CHECK(is_t < was_t - 0.3, "trim gains");
+    ground = -1; stored = 5; trim = 0;                          /* an OSD that never says so: nothing is done */
+    { const res_t x0 = run(1, 0, 5, 8, 0, hold, 300, 4); trim = 1; const res_t x1 = run(1, 0, 5, 8, 0, hold, 300, 4);
+      CHECK(x0.sets == 1 && x1.sets == 1, "trim without the OSD: %d, %d sets", x0.sets, x1.sets); }
+    ground = 1; arms = 60; trim = 0;
+    part = soon = direct = 0; ahead = 0; row_wake = 4; stored = 1e9;
     int worst = 0; double mx = 0; for (unsigned s = 0; s < 40; s++) { res_t e = run(1, 0, rnd() * 80 - 40, rnd() * 10, 0, hold, 120, 100u + s); if (e.sets > worst) worst = e.sets; if (e.mean > mx) mx = e.mean; CHECK(!e.off, "seed %u", s); }
     printf("40 cameras: at most %d sets, worst mean %.2f ms\n", worst, mx);
     int h, v; gl_timing(PIC_US, 14.82, &h, &v); printf("nominal timing %dx%d: %.2f ppm long\n", h, v, (h * (double)v / BEAM_PIXELS / PIC_US - 1) * 1e6);
