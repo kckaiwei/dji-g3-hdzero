@@ -2858,6 +2858,8 @@ static int run_live_dsp(int freq_mhz, int band_sel, int use_nco, int gain_db, in
         fprintf(stderr, "open_ofdm (s2): stopped (chunks=%llu ap_ovr=%u ap_avg=%u us [dsp=%u ap=%u] max=%u us, a chunk lasts %.0f us)\n",
                 (unsigned long long)fst.chunks, fst.ap_overruns, fst.ap_avg_proc_us, fst.ap_avg_dsp_us, fst.ap_avg_ap_us,
                 fst.ap_max_proc_us, (double)S2_DEMOD_CHUNK_SYMS * OFDM_T / ofdm_band_msps(band));
+        if (fst.soon) fprintf(stderr, "open_ofdm (s2): sliced right after their own work: %.1f %% of the banks\n",
+                              fst.syms ? fst.soon_banks * 400.0 / (double)fst.syms : 0.0);
         struct s2_ofdm_telem tm;
         const int have_tm = s2_radio_telem(&tm) == 0;
         if (have_tm && tm.ant_mask == 0x0fu)        /* cp: the time its processor takes for a set of weights (how many) */
@@ -3143,7 +3145,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "open_ofdm (s2): 4 antennas, upstream's firmware of 67d9f44 unchanged, with its calibration (%s, %s)\n",
                     files.ap, files.cp);
         }
-        if (picked == OFDM_ENGINE_DSP4 && strstr(files.ap, "ap_ofdm4p2.bin")) s2_opts.part_syms = set.radio_part;
+        if (picked == OFDM_ENGINE_DSP4 && strstr(files.ap, "ap_ofdm4p2.bin")) {
+            s2_opts.part_syms = set.radio_part;
+            s2_opts.part_soon = set.radio_soon;
+        }
         s2_radio_set_opts(&s2_opts);
         return run_live_dsp(freq_mhz, band_sel, use_nco, gain_db, show_osd, &files);
     }

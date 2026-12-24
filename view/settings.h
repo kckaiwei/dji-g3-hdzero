@@ -22,6 +22,7 @@ typedef struct {
     int direct;     /* 1 = rows are written into the picture that is on the panel; 2 = only while it runs at the camera's rate */
     int radio_part; /* DSP 4 antennas, weights that follow: symbols a USB transfer, 32 (as released), 16, 8 or 4 */
     int ahead;      /* with match: us that the sync is later than nine in ten pictures need (GL_AHEAD), 0 = as released */
+    int radio_soon; /* with radio_part: the radio chip slices 4 symbols right after its work on them, where there is time */
     int trim;       /* with match: the panel is set again on the ground when it would be late or early before long (GL_TRIM_S) */
     int panel90;    /* 1 = match also for 540p90: the panel at 90 Hz */
     int cpu_awake;  /* 1 = the processor's cores do not fall into deep sleep (/dev/cpu_dma_latency) */

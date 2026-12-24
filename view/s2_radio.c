@@ -741,7 +741,7 @@ int s2_radio_start(int two_ant, int auto_fe) {
     struct s2_usb_rsp rsp;
     const uint32_t ask = g_s2_opts.part_syms == 4 || g_s2_opts.part_syms == 8 || g_s2_opts.part_syms == 16
                        ? (uint32_t)g_s2_opts.part_syms : S2_DEMOD_CHUNK_SYMS;
-    const uint32_t a1 = 1u | (ask < S2_DEMOD_CHUNK_SYMS ? (ask / 4u) << S2_DEMOD_PART_SHIFT : 0u);
+    const uint32_t a1 = 1u | (ask < S2_DEMOD_CHUNK_SYMS ? (ask / 4u) << S2_DEMOD_PART_SHIFT | (g_s2_opts.part_soon ? S2_DEMOD_PART_SOON : 0u) : 0u);
     if (s2_rpc(g_s2.fd, S2_USB_OP_DEMOD_STREAM, a0, a1, 0xfffffffeu, a3, &rsp, NULL, 0u) != 0 ||
         rsp.status != 0u) {
         fprintf(stderr, "s2_radio: DEMOD_STREAM start failed st=0x%08x\n", rsp.status);
@@ -765,8 +765,13 @@ int s2_radio_start(int two_ant, int auto_fe) {
     if (part != ask) fprintf(stderr, "s2_radio: this firmware sends whole chunks only, not %u symbols at a time\n", ask);
     else if (part < S2_DEMOD_CHUNK_SYMS) fprintf(stderr, "s2_radio: %u symbols a USB transfer\n", part);
 
+    const int soon = part < S2_DEMOD_CHUNK_SYMS && (rsp.v2 & S2_DEMOD_RSP2_PART_SOON);
+    if (g_s2_opts.part_soon) fprintf(stderr, "s2_radio: slicing right after a bank's own work: %s\n", soon ? "where there is time" : "not with this firmware");
+
     pthread_mutex_lock(&g_s2.mu);
     g_s2.part = part;
+    g_s2.st.soon = soon;
+    g_s2.st.soon_banks = 0u;
     g_s2.head = g_s2.tail = 0u;
     g_s2.stop_req = 0;
     g_s2.st.failed = 0;
@@ -867,8 +872,9 @@ void s2_radio_stop(void) {
 
     if (g_s2.fd >= 0) {
         struct s2_usb_rsp rsp;
-        if (s2_rpc(g_s2.fd, S2_USB_OP_DEMOD_STREAM, 0u, 0u, 0u, 0u, &rsp, NULL, 0u) == 0) {
+        if (s2_rpc(g_s2.fd, S2_USB_OP_DEMOD_STREAM, 0u, g_s2.st.soon ? S2_DEMOD_PART_SOON : 0u, 0u, 0u, &rsp, NULL, 0u) == 0) {
             pthread_mutex_lock(&g_s2.mu);
+            g_s2.st.soon_banks     = g_s2.st.soon ? rsp.v0 : 0u;
             g_s2.st.ap_avg_proc_us = rsp.v1;
             g_s2.st.ap_overruns    = rsp.v2 >> 16;
             g_s2.st.ap_max_proc_us = rsp.v2 & 0xffffu;

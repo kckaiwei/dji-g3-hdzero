@@ -45,7 +45,8 @@ static double hook_us = 1000;
 static int naps = 1;              /* the hook sleeps until the radio's next tick after 16 blocks without a pause (hook.c, busy) */
 /* With `part`, the DSP engine: a USB transfer brings that many symbols (S2_DEMOD_PART_SHIFT; 32 is what all images can do).
  * Counted from ap_ofdm.c, not measured: the DSP takes 119 us for a bank of 4 symbols once it is complete; a bank is sliced by
- * the DSP's work on the second one after it, or with `soon` right after its work on the next one, for 34 us more. */
+ * the DSP's work on the second one after it, or with `soon` right after its work on the next one, for 34 us more,
+ * or with 2 (radio_soon) after its own, in the same time without the bank between. */
 static int part, soon;
 static double ahead;              /* genlock_t.ahead */
 static int trim;                  /* genlock_t.trim */
@@ -110,7 +111,7 @@ static res_t run(int lock, int margin, double ppm, double warm, double cut, doub
         }
         if (part) {
             const double BANK = 4 * 39.11, CHUNK = 8 * BANK, phase = gridp / grid * CHUNK, USB = 60, SYM = 6, WAKE = 30;
-            const double ready = soon ? BANK + 119 + 34 : 2 * BANK + 119;       /* the last bank's symbols, after its end */
+            const double ready = soon ? (soon > 1 ? 0 : BANK) + 119 + 34 : 2 * BANK + 119;       /* the last bank's symbols, after its end */
             for (int r = -1; r < ROWS; r++) {
                 const double at = air + (M->from + (r < 0 ? M->row - 6.5 : M->row * (r + 1))) * M->sym;
                 const double len = part * 39.11, end = ceil((at - phase) / len) * len + phase;     /* of its part, on the air */
@@ -342,7 +343,7 @@ int main(int ac, char **av) {
     static const struct { const char *s; int part, soon, direct; double ahead; } LEAD[] = {
         { "as it is", 32, 0, 0, 0 }, { "radio_part 16", 16, 1, 0, 0 }, { "radio_part 8", 8, 1, 0, 0 }, { "radio_part 4", 4, 1, 0, 0 },
         { "direct", 32, 0, 1, 0 }, { "radio_part 8, direct", 8, 1, 1, 0 }, { "the same, ahead 400", 8, 1, 1, 400 },
-        { "radio_part 4, direct, ahead 400", 4, 1, 1, 400 }, { "radio_part 8, ahead 400", 8, 1, 0, 400 } };
+        { "radio_part 4, direct, ahead 400", 4, 1, 1, 400 }, { "the same, radio_soon", 4, 2, 1, 400 }, { "radio_part 8, ahead 400", 8, 1, 0, 400 } };
     for (int m = 0; m < 2; m++) {
         double first = 0;
         for (unsigned i = 0; i < sizeof LEAD / sizeof *LEAD; i++) {

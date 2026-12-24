@@ -87,12 +87,14 @@ Only simulated, never run on the radio; whether that part of the DSP memory is a
 The radio sent 32 symbols (1.25 ms) at a time, so the first of them lay there for over 1 ms, and a bank of 4 symbols was sliced by the
 DSP's work on the second bank after it. With `S2_DEM_PARTS` and bits 8 to 11 of DEMOD_STREAM's `a1`, a chunk goes out in 2, 4 or 8
 transfers, and a bank is sliced right after the DSP's work on the next one, if there is time left before the bank after that.
-Otherwise it is sliced as before, one bank later. The answer's `v1` tells the host the size; an image that does not know the bits
+Otherwise it is sliced as before, one bank later. With bit 12 (`S2_DEMOD_PART_SOON`, `radio_soon` in `dev.conf`) the AP does its part for a
+bank right after the bank's own DSP work, and it is sliced then, if DSP, AP and slicing fit into a bank with 20 us to spare. All three
+are measured all the time; without the time the AP works beside the DSP as before. Nothing is assumed about how long they take. The answer's `v1` tells the host the size; an image that does not know the bits
 says 15,360 bytes, and the host goes on with that.
 
 | File | Change |
 |---|---|
-| `hook/s2/s2_parts.h` | new: which banks the next transfer takes |
+| `hook/s2/s2_parts.h` | new: which banks the next transfer takes, and when a bank is sliced |
 | `hook/ap_ofdm.c` | `S2_DEM_PARTS`; without it the image is the same byte for byte |
 | `hook/s2/s2_usb_proto.h` | the bits |
 | `hook/build_ap_ofdm.py` | target `ap-parts` |

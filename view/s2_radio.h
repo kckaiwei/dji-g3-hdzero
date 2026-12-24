@@ -26,6 +26,8 @@ typedef struct {
     uint32_t ap_max_proc_us;
     uint32_t ap_avg_dsp_us;
     uint32_t ap_avg_ap_us;
+    int      soon;         /* the firmware takes part_soon ... */
+    uint32_t soon_banks;   /* ... banks of 4 symbols that were sliced right after their own work */
     uint32_t usb_speed;    /* 4 = SuperSpeed, 0 = HighSpeed */
     int      failed;
 } s2_radio_stats_t;
@@ -42,6 +44,7 @@ typedef struct {
     int agc_peaks;     /* S2_DEMOD_AGC_PEAKS (default 1) */
     int gain_hold_db;  /* S2_GAIN_HOLD_OFF or -15..45 */
     int part_syms;     /* symbols a USB transfer: 32 (default), or 16, 8, 4 with an AP image that can (S2_DEMOD_PART_SHIFT) */
+    int part_soon;     /* with part_syms: a bank is sliced after its own work, where there is time (S2_DEMOD_PART_SOON) */
     int iqmc_mode;     /* 2 = neutral/valid=0 (default), 1 = AUTO_IQMC, 0 = leave L1C untouched */
 } s2_stream_opts_t;
 

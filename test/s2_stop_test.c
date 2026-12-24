@@ -25,8 +25,9 @@ static int hang_at, hang_out, calls, streaming, queued;
 static struct s2_usb_rsp answer;
 static int have_answer, extra, writing;
 static struct usbdevfs_urb *q[64];
-static int parts_known, part_len, odd_counts;     /* the radio can send parts; bytes a transfer, 0 a whole chunk */
+static int parts_known, part_len, odd_counts;     /* the radio can send parts, and with 2 S2_DEMOD_PART_SOON too; bytes a transfer, 0 a whole chunk */
 static unsigned long got_syms;
+static s2_radio_stats_t last;
 static volatile int stop;
 static uint64_t stop_at;
 
@@ -65,9 +66,12 @@ static int fake_ioctl(int fd, unsigned long what, void *arg) {
         if (c->op == S2_USB_OP_TELEM) { answer.extra_len = 80u; extra = 80; }
         if (c->op == S2_USB_OP_DEMOD_STREAM) {
             const uint32_t ask = (c->a1 >> S2_DEMOD_PART_SHIFT) & S2_DEMOD_PART_MASK;
-            streaming = c->a1 != 0u;
+            streaming = c->a2 != 0u;                /* 0: asks how the last one went */
             if (streaming) part_len = parts_known && ask ? (int)(ask * 4u * sizeof(struct s2_ofdm_sym_pkt)) : 0;
             answer.v1 = part_len ? (uint32_t)part_len : (uint32_t)S2_DEMOD_CHUNK_SZ;
+            const int soon = parts_known > 1 && (c->a1 & S2_DEMOD_PART_SOON);
+            if (streaming) answer.v2 = soon && ask ? S2_DEMOD_RSP2_PART_SOON : 0u;
+            else answer.v0 = soon ? 77u : 5u;   /* such banks, or the chunks */
         }
         if (c->op == S2_USB_OP_DSP_HALT && streaming) { streaming = 0; have_answer = 0; }
         return (int)b->len;
@@ -102,6 +106,7 @@ static double run(int at, int out, int ms) {
         }
         if (dead) { s2_radio_drop(); continue; }
         s2_radio_stop();
+        s2_radio_stats(&last);
         struct s2_ofdm_telem tm;
         (void)s2_radio_telem(&tm);
         s2_radio_close();
@@ -135,14 +140,14 @@ int main(void) {
     printf("silent at every call in turn: at most %.2f s %s\n", worst, worst <= 2.0 && all > 15 ? "ok" : "FAILED");
     /* a chunk in parts (dev.conf radio_part), from a radio that can and from one that cannot */
     int bad = 0;
-    for (parts_known = 1; parts_known >= 0; parts_known--) for (int syms = 4; syms <= 16; syms *= 2) {
-        s2_stream_opts_t o = { .part_syms = syms };
+    for (parts_known = 2; parts_known >= 0; parts_known--) for (int syms = 4; syms <= 16; syms *= 2) {
+        s2_stream_opts_t o = { .part_syms = syms, .part_soon = 1 };
         s2_radio_set_opts(&o);
         got_syms = 0; odd_counts = 0;
         const double s = run(-1, 0, 300);
-        const int ok = got_syms > 1000 && !odd_counts && s <= 2.0 && (part_len != 0) == parts_known;
+        const int ok = got_syms > 1000 && !odd_counts && s <= 2.0 && (part_len != 0) == (parts_known != 0) && last.soon == (parts_known > 1) && last.soon_banks == (parts_known > 1 ? 77u : 0u);
         bad += !ok;
-        printf("%d symbols a transfer, %s: %lu symbols, out %.2f s after the stop %s\n", syms, parts_known ? "known" : "not known", got_syms, s, ok ? "ok" : "FAILED");
+        printf("%d symbols a transfer, %s: %lu symbols, out %.2f s after the stop %s\n", syms, parts_known > 1 ? "known, and part_soon" : parts_known ? "known" : "not known", got_syms, s, ok ? "ok" : "FAILED");
     }
     return !(worst <= 2.0 && all > 15) || bad;
 }
