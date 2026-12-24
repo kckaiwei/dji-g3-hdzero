@@ -96,7 +96,7 @@ says 15,360 bytes, and the host goes on with that.
 | `hook/ap_ofdm.c` | `S2_DEM_PARTS`; without it the image is the same byte for byte |
 | `hook/s2/s2_usb_proto.h` | the bits |
 | `hook/build_ap_ofdm.py` | target `ap-parts` |
-| `../assets/ap_ofdm4p2.bin` | built with `--toolchain ndk --target ap-parts`, but with clang 19 of Ubuntu in the NDK's place; to be built again with the NDK before a release |
+| `../assets/ap_ofdm4p2.bin` | built with `--toolchain ndk --target ap-parts` and NDK r28c, which also builds `../assets/ap_ofdm4f2.bin` to the same bytes as committed |
 
 It goes with the CP images `cp_ofdm4f2.bin` and `cp_ofdm4g2.bin`. Off without `radio_part` in `dev.conf`. Never run on the radio: whether the
 DSP has the time for the additional call is not known. Tests: `../test/parts_test.c`, `../test/s2_stop_test.c`.

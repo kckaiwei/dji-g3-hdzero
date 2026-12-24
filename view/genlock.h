@@ -50,6 +50,20 @@
 #define GL_LOOK     8           /* after so many seconds the sync of a panel that was set sooner is looked at again */
 #define GL_WORSE    1500.0      /* and moved, once and on the ground only, if it is this far from what it should be */
 #define GL_NEAR     2000.0      /* instead of GL_FAR while it costs nothing to set the panel again */
+/* `trim`: the panel's rate is a little slow on purpose, and off by the camera's warming up as well. 5 ppm are 1.5 ms after five
+ * minutes, for every row. In flight nothing can be done about that. On the ground the panel is set once more when, going on as
+ * it does, the sync will be that far off before long; the rate is known better by then than when it was set first. */
+#define GL_TRIM_S     120.0     /* seconds looked ahead */
+#define GL_TRIM_LATE  1400.0    /* us; as set anew it may be 900 late, and 4 ppm slow */
+#define GL_TRIM_EARLY (-300.0)
+#define GL_TRIM_REST  20        /* seconds after the panel was set */
+#define GL_TRIMS      3         /* for one camera: each makes the panel black for a moment */
+/* A camera that becomes slower as it warms up is worse than one that becomes faster: the sync comes too early then, and in
+ * flight nothing helps. So the panel is set to where the rate is going. That is told by what it did over GL_PAST seconds: with
+ * the lines' own length in it and a minute to warm up, 0.8 of that is still to come. Before there are so many, by the
+ * rate that the camera had at the end of an earlier run. */
+#define GL_PAST       40
+#define GL_TO_COME    0.8
 
 typedef struct {
     double T0;                              /* a picture's nominal length; 0: no camera */
@@ -69,6 +83,13 @@ typedef struct {
                                              * another one's rate; it was set with `rate`, not yet checked */
     int looked, better, moved;              /* GL_LOOK was; `would` is to be taken; it was, with one set more */
     double ahead;                           /* instead of GL_AHEAD, us; 0: that */
+    int trim;                               /* the setting: GL_TRIM_*, only while the craft says that it is on the ground */
+    int off_soon, asked, trims, rest;       /* so many seconds in a row it was wanted; it is being done; how often; seconds since set */
+    double past[GL_PAST]; int np;           /* b of the last seconds */
+    double in;                              /* with `trim`: what a row takes to come in, us a line of the panel (gl_other_row) */
+    int direct;                             /* with `trim`: the needs are gl_row_direct's */
+    double lq[GL_SECONDS], row, would_row;  /* the panel's row that the needs are for: per second, now, and `would`'s */
+    double seed;                            /* with `seeded`: that rate, as b */
     double ran;                             /* us a row with the timing that the panel was given, 0: none. h, v: the next one's */
     double slack;                           /* of the last second, with `set` */
     int h, v;
@@ -81,6 +102,7 @@ static inline void gl_camera(genlock_t *g, double T0) {     /* from the beginnin
     g->rate = o.rate; g->was = o.was; g->lost = o.lost; g->came = o.came;
     g->seeded = o.seeded; g->known = o.known; g->fresh = o.fresh; g->wrong = o.wrong; g->quick = o.quick;
     g->looked = o.looked; g->moved = o.moved; g->ran = o.ran; g->ahead = o.ahead;
+    g->trim = o.trim; g->trims = o.trims; g->rest = o.rest; g->seed = o.seed; g->in = o.in; g->direct = o.direct;
     if (g->known) g->b = g->rate;
 }
 
@@ -127,6 +149,19 @@ static inline void gl_timing_rows(double T, double in, int *h, int *v) {
     }
 }
 
+/* What the panel's row lasts decides which row the sync has to wait for: with one that is shorter than a row takes to come in
+ * it is the last, and the sync is wanted that much later. The choices of gl_timing differ by up to 1 ms so. A need is
+ * noted for the timing of its time; this is what it differs by with another one. */
+static inline double gl_waits(const genlock_t *g, double row) {     /* the sync wanted, from the first row's end */
+    return fmax(g->direct ? -GL_BLANK * row : GL_HAND, 1080.0 * g->in - (GL_BLANK + 1080.0) * row);
+}
+static inline double gl_other_row(const genlock_t *g, double was, double is) {
+    if (!g->trim || g->in <= 0.0 || was <= 0.0 || is <= 0.0) return 0.0;
+    return gl_waits(g, is) - gl_waits(g, was);
+}
+/* With the timing that the panel has or, while one is due, will get: us a row */
+static inline double gl_next(const genlock_t *g) { return g->set && !g->due && g->ran > 0.0 ? g->ran : g->h / BEAM_PIXELS; }
+
 static inline void gl_second(genlock_t *g) {
     const int n = g->n, nn = g->nn;
     g->n = g->nn = 0;
@@ -146,10 +181,11 @@ static inline void gl_second(genlock_t *g) {
         memmove(g->ly, g->ly + 1, (GL_SECONDS - 1) * sizeof *g->ly);
         memmove(g->lr, g->lr + 1, (GL_SECONDS - 1) * sizeof *g->lr);
         memmove(g->lj, g->lj + 1, (GL_SECONDS - 1) * sizeof *g->lj);
+        memmove(g->lq, g->lq + 1, (GL_SECONDS - 1) * sizeof *g->lq);
         g->m--;
     }
     /* messages come late, never early: the earliest count (the third, for a false one). Needs: what is enough for nine in ten */
-    g->lk[g->m] = g->k; g->ly[g->m] = g->late[2]; g->lr[g->m] = g->need[nn * 9 / 10]; g->lj[g->m] = (unsigned char)jam; g->m++;
+    g->lk[g->m] = g->k; g->ly[g->m] = g->late[2]; g->lr[g->m] = g->need[nn * 9 / 10]; g->lj[g->m] = (unsigned char)jam; g->lq[g->m] = g->row; g->m++;
     double x = 0, y = 0, xx = 0, xy = 0;
     for (int i = 0; i < g->m; i++) { x += g->lk[i]; y += g->ly[i]; }
     x /= g->m; y /= g->m;
@@ -160,10 +196,16 @@ static inline void gl_second(genlock_t *g) {
     g->b = g->known && g->m < GL_FIRST ? g->rate : g->m > 2 && xx > 0.0 ? xy / xx : 0.0;
     if (g->m >= GL_FIRST) { g->rate = g->b; g->known = 1; }
     g->a = y - g->b * x;
+    if (g->m >= GL_FIRST) {
+        if (g->np == GL_PAST) memmove(g->past, g->past + 1, (GL_PAST - 1) * sizeof *g->past);
+        else g->np++;
+        g->past[g->np - 1] = g->b;
+    }
     /* needs were noted as lateness too: against t0 + k T0 */
     double r[GL_SECONDS];
     int nr = 0;
-    for (int i = 0; i < g->m; i++) if (!g->lj[i] || !clear) r[nr++] = g->lr[i] - g->a - g->b * g->lk[i];
+    g->would_row = gl_next(g);
+    for (int i = 0; i < g->m; i++) if (!g->lj[i] || !clear) r[nr++] = g->lr[i] - g->a - g->b * g->lk[i] + gl_other_row(g, g->lq[i], g->would_row);
     gl_sort(r, nr);
     g->would = r[((nr - 1) * 3) / 4] + (g->ahead > 0.0 ? g->ahead : GL_AHEAD);                /* of two or three seconds never the worst */
     if (!g->set) g->req = g->would;
@@ -178,7 +220,7 @@ static inline void gl_second(genlock_t *g) {
 /* A picture begins */
 static inline void gl_begin(genlock_t *g, double T0, double t) {
     if (T0 != g->T0) {
-        g->wrong = g->T0 > 0.0; g->known = g->quick = g->sets = g->looked = g->moved = 0; g->fresh = 1; g->lost = GL_LOST; g->came = t;
+        g->wrong = g->T0 > 0.0; g->known = g->quick = g->sets = g->looked = g->moved = g->trims = 0; g->fresh = 1; g->lost = GL_LOST; g->came = t;
         gl_camera(g, T0);
     }
     if (g->t0 == 0.0) { g->t0 = g->last = g->from = t; g->k = 0; }
@@ -187,7 +229,7 @@ static inline void gl_begin(genlock_t *g, double T0, double t) {
     const double off = late - g->a - g->b * k;
     if (g->m >= 2 && (off < -GL_STRAY || off > 2 * GL_STRAY)) {
         if (++g->strays > (g->away > 0.0 ? GL_BACK : GL_STRAYS)) {
-            if (g->away > 0.0) { g->fresh = 1; g->lost = g->away; g->came = t; g->sets = g->looked = g->moved = 0; }
+            if (g->away > 0.0) { g->fresh = 1; g->lost = g->away; g->came = t; g->sets = g->looked = g->moved = g->trims = 0; }
             gl_camera(g, T0);
         }
         return;
@@ -211,6 +253,7 @@ static inline double gl_row(int row, int lines, double row_us, double t) {
 /* The same when the rows go into the picture that is on the panel: nothing is handed over, so nothing waits for that */
 static inline double gl_row_direct(int row, int lines, double row_us, double t) { return t - (GL_BLANK + row * lines) * row_us; }
 static inline void gl_need(genlock_t *g, double sync) {
+    g->row = gl_next(g);
     if (g->t0 > 0.0 && g->nn < GL_MOST && !g->strays) g->need[g->nn++] = sync - g->t0 - g->k * g->T0;
 }
 
@@ -233,27 +276,51 @@ static inline double gl_slack(const genlock_t *g, const beam_t *b) {
 /* The same against where it would be put now */
 static inline double gl_worse(const genlock_t *g, const beam_t *b) { return gl_slack(g, b) + g->req - g->would; }
 
+/* How much slower the camera will become, as a part of its rate; -1: nothing tells */
+static inline double gl_to_come(const genlock_t *g) {
+    if (g->T0 <= 0.0) return -1.0;
+    const double x = g->np == GL_PAST ? GL_TO_COME * (g->b - g->past[0]) / g->T0 : g->seeded ? (g->seed - g->b) / g->T0 : -1.0;
+    /* (one that is slower already than it was at the end is not that camera) */
+    if (g->np < GL_PAST && (!g->seeded || x > GL_OTHER || x < -2e-6)) return -1.0;
+    return x > GL_OTHER ? GL_OTHER : x > 0.0 ? x : 0.0;
+}
+/* The same GL_TRIM_S from now, if both go on as they do */
+static inline double gl_soon(const genlock_t *g, const beam_t *b) {
+    const double more = gl_to_come(g);
+    return gl_worse(g, b) + ((b->own - gl_period(g)) / gl_period(g) - (more > 0.0 ? more : 0.0)) * GL_TRIM_S * 1e6;
+}
+static inline int gl_drifts(const genlock_t *g, const beam_t *b) {
+    const double x = gl_soon(g, b);
+    return b->own > 0.0 && gl_to_come(g) >= 0.0 && (x > GL_TRIM_LATE || x < GL_TRIM_EARLY);
+}
+
 /* The rate that this mode's camera had the last time */
-static inline void gl_rate(genlock_t *g, double ppm) { g->rate = g->b = ppm * 1e-6 * g->T0; g->known = g->seeded = 1; }
-static inline double gl_slower(const genlock_t *g) { return g->m < GL_FIRST && g->known ? 1.0 + GL_GUESS : 1.0; }
+static inline void gl_rate(genlock_t *g, double ppm) { g->rate = g->b = g->seed = ppm * 1e-6 * g->T0; g->known = g->seeded = 1; }
+static inline double gl_slower(const genlock_t *g) {
+    const double more = g->trim && g->m >= GL_FIRST ? gl_to_come(g) : 0.0;
+    return g->m < GL_FIRST && g->known ? 1.0 + GL_GUESS : 1.0 + (more > 0.0 ? more : 0.0);
+}
 
 /* The panel did not take it: it has its 100 Hz */
 static inline void gl_refused(genlock_t *g) { g->set = g->due = g->bad = g->good = g->quick = g->better = 0; g->ran = 0.0; }
 
 /* The panel is about to be set: where its sync goes is taken from what is known by now */
-static inline void gl_take(genlock_t *g) { g->req = g->would; }
+static inline void gl_take(genlock_t *g) {
+    const double row = g->h / BEAM_PIXELS;
+    g->would += gl_other_row(g, g->would_row, row); g->would_row = row;
+    g->req = g->would;
+}
 
 /* What a row lasts on the panel as it runs now, 0: its 100 Hz. Not by `set`: that says whether the timing is the one
  * wanted, and the panel keeps ours also while it is not (another camera, a wrong rate, in flight) */
 static inline double gl_runs(const genlock_t *g, const beam_t *b) {
     return b->own <= 0.0 ? 0.0 : g->ran > 0.0 ? g->ran : g->h / BEAM_PIXELS;
 }
-/* And with the timing that it has or, while one is due, will get */
-static inline double gl_next(const genlock_t *g) { return g->set && !g->due && g->ran > 0.0 ? g->ran : g->h / BEAM_PIXELS; }
 
 /* The panel was set to the line as it is; ok 0: it could not be */
 static inline void gl_done(genlock_t *g, int ok) {
-    g->set = ok; g->sets++; g->moved += g->better;
+    g->set = ok; g->sets++; g->moved += g->better || g->asked; g->trims += g->asked;       /* neither counts for GL_SETS */
+    g->off_soon = g->asked = g->rest = 0;
     g->due = g->bad = g->good = g->fresh = g->wrong = g->better = 0;
     g->ran = ok ? g->h / BEAM_PIXELS : 0.0;
     g->quick = g->m < GL_FIRST; g->was = g->b;
@@ -267,6 +334,14 @@ static inline void gl_done(genlock_t *g, int ok) {
 enum { GL_LEAVE, GL_HELD, GL_SET, GL_OWN };                     /* GL_HELD: go on with the timing it has; GL_OWN: 100 Hz */
 static inline int gl_panel(genlock_t *g, const beam_t *b, int ours, int ground, double now) {
     if (g->off == 2) return ours ? GL_OWN : GL_LEAVE;
+    if (g->asked) {                                             /* a picture has come since, so h and v are of now */
+        if (g->wrong || g->off || !g->set) g->asked = 0;        /* a matter of its own: below */
+        else if (ours && g->trim && ground == 1 && b->steady >= BEAM_STEADY && gl_drifts(g, b)) return GL_SET;
+        else { g->asked = g->due = g->off_soon = 0; return GL_LEAVE; }
+    } else if (g->trim && ours && ground == 1 && g->set && !g->due && !g->off && g->off_soon >= GL_BAD) {
+        g->asked = g->due = 1;
+        return GL_LEAVE;
+    }
     if (!g->due && !g->off) return GL_LEAVE;
     const int may = ground >= 0 ? ground : now - g->came < (ours || g->seeded ? GL_SOON : GL_LATEST) && g->lost >= GL_LOST;
     if (!ours) return g->due && may ? GL_SET : GL_LEAVE;
@@ -296,6 +371,8 @@ static inline int gl_watch(genlock_t *g, const beam_t *b) {
         g->looked = 1;
         if (fabs(gl_worse(g, b)) > GL_WORSE) g->better = g->due = 1;
     }
+    if (g->rest < GL_TRIM_REST) g->rest++;
+    g->off_soon = g->trim && g->m >= GL_FIRST && g->rest >= GL_TRIM_REST && g->trims < GL_TRIMS && gl_drifts(g, b) ? g->off_soon + 1 : 0;
     if (x >= GL_EARLY && x <= GL_FAR) { g->bad = 0; if (++g->good > GL_LONG) { g->sets = 1; g->moved = 0; } return 0; }
     g->good = 0;
     if (++g->bad < GL_BAD) return 0;

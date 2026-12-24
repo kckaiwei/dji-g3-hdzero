@@ -305,6 +305,7 @@ static int      g_rows = 0;        /* which of the panel's timings at that rate:
 static int      g_match_first = 0; /* the panel before the pictures and the recorder (panel_first.h) */
 static int      g_direct = 0;      /* rows go into the picture that is on the panel; 2: only at the camera's rate */
 static int      g_ahead = 0;       /* us, genlock_t.ahead */
+static int      g_trim = 0;        /* genlock_t.trim */
 static int      g_panel90 = 0;     /* the panel at 90 Hz for 540p90 */
 static int      g_early = 1;       /* hand pictures to the display before their last rows are written */
 static int      g_lost = 0;        /* after a lost signal only a whole picture is shown (SIGNAL LOST itself: hud_warn.h) */
@@ -443,6 +444,7 @@ static void on_hud_settings(const ofdm_settings_t *set) {
     __atomic_store_n(&g_match_first, set->match_first, __ATOMIC_RELAXED);
     __atomic_store_n(&g_direct, set->direct, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ahead, set->ahead, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_trim, set->trim, __ATOMIC_RELAXED);
     __atomic_store_n(&g_panel90, set->panel90, __ATOMIC_RELAXED);
     __atomic_store_n(&g_lost, set->lost, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hide, set->hide, __ATOMIC_RELAXED);
@@ -823,6 +825,7 @@ static void *panel_fn(void *arg) {
         const int rec = want || ours ? word_read(rec_file) : REC_OFF;
         pthread_mutex_lock(&G.mu);
         const int quit = G.quit, shows = now - G.seen < 1000000u;
+        G.g.trim = __atomic_load_n(&g_trim, __ATOMIC_RELAXED) && rec != REC_RUNS;      /* no recording is stopped for that */
         if (now - watched >= 1000000u && shows) { watched = now; gl_watch(&G.g, &bm); }
         const int other = direct != was_direct;                /* wants another moment of the sync: learn it anew, from 100 Hz */
         was_direct = direct;
@@ -865,7 +868,7 @@ static int panel_every(const ofdm_mode_t *m) { return mode_cycle_us(m) > 30000.0
 static double panel_cycle_us(const ofdm_mode_t *m) { return mode_cycle_us(m) / panel_every(m); }
 
 /* A whole picture was decoded; need: the earliest sync it could have been shown at */
-static void panel_measure(const ofdm_mode_t *m, uint64_t t_begin, double need, double in) {
+static void panel_measure(const ofdm_mode_t *m, uint64_t t_begin, double need, int direct, double in) {
     const double T0 = panel_cycle_us(m);
     pthread_mutex_lock(&G.mu);
     G.plain = T0 < 16000.0 || T0 > 17400.0;                    /* 60 Hz is what the panel is known to do */
@@ -873,6 +876,7 @@ static void panel_measure(const ofdm_mode_t *m, uint64_t t_begin, double need, d
     if (G.plain) { pthread_mutex_unlock(&G.mu); return; }
     const int other = T0 != G.g.T0;
     G.g.ahead = __atomic_load_n(&g_ahead, __ATOMIC_RELAXED);
+    G.g.in = in; G.g.direct = direct;
     double ppm;
     G.g.every = panel_every(m);
     gl_begin(&G.g, T0, (double)t_begin);
@@ -1113,7 +1117,7 @@ static void *pic_worker_fn(void *arg) {
             if (tail > w->us_tail_max) w->us_tail_max = tail;
             pthread_mutex_unlock(&w->mu);
             po.osd = s->osd;
-            if (early.on && early.need > 0.0 && !early.whole) panel_measure(mode, s->t_begin, early.need, (double)early.row_us / early.lh);
+            if (early.on && early.need > 0.0 && !early.whole) panel_measure(mode, s->t_begin, early.need, early.direct || early.into, (double)early.row_us / early.lh);
             else if (!early.on) { pthread_mutex_lock(&G.mu); G.plain = 1; pthread_mutex_unlock(&G.mu); }
         } else if (cur && cur != &hid && !(early.on && early.pushed)) {       /* handed over already: the display gives it back */
             if (hw.strips) screen_rows(cur, 0, shown_mode.h);      /* nothing of it may come out of the cache over what the unit writes */
@@ -1180,6 +1184,12 @@ static void pic_times(pic_worker_t *w, char *out, size_t n) {
     snprintf(out + at, n - at, " panel=%d/%d cam=%+.1fppm/%ds slack=%.1fms held=%u gnd=%d", G.g.set, G.g.sets, gl_ppm(&G.g), G.g.m, G.g.set ? G.g.slack * 1e-3 : 0.0, G.held, __atomic_load_n(&g_ground, __ATOMIC_RELAXED));
     at = strlen(out);
     snprintf(out + at, n - at, " rec=%d ref=%d want=%.2fms", G.rec, G.pf.refused, G.g.req * 1e-3);
+    if (G.g.trim && G.g.set) {                                 /* how late the sync will be in GL_TRIM_S; how often it was set for that */
+        beam_t bm;
+        screen_beam(&bm);
+        at = strlen(out);
+        if (bm.own > 0.0 && G.g.m > 0) snprintf(out + at, n - at, " soon=%.1fms trims=%d", gl_soon(&G.g, &bm) * 1e-3, G.g.trims);
+    }
     pthread_mutex_unlock(&G.mu);
     pthread_mutex_unlock(&w->mu);
 }
